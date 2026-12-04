@@ -1,9 +1,6 @@
 # Native SGFX runtime. Cargo builds and tracks the library through the SDK.
-[[layers]]
-kind = "script"
-source = "prepare-config.sh"
-to = "/lib/sgfx"
-
+# The bundle sets no flags for application builds: each application repository
+# declares its own in a checked-in Cargo config.
 [[layers]]
 kind = "cargo"
 source = "../.."
