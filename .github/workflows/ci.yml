@@ -176,8 +176,9 @@ jobs:
       - name: Link the native VirGL plugin and verify its Scarlet OSABI
         # Rebuild std with bitcode for ThinLTO, as the native packaging script
         # does. Prebuilt target libraries may omit their LLVM bitcode sections.
+        # rustc's version script limits the cdylib's dynamic symbols to its C
+        # ABI entry points, as on Linux; no default-visibility flag is needed.
         env:
-          RUSTFLAGS: -Zdefault-visibility=hidden
           CARGO_PROFILE_RELEASE_LTO: thin
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
         run: |
