@@ -103,6 +103,19 @@ jobs:
       - name: Check Linux SWS and Wayland WSI
         run: cargo check --locked -p vulkan-sgfx --features scarlet-wsi
 
+  scarlet-artifacts:
+    # The Nix packages that Scarlet images compose.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            accept-flake-config = true
+      - name: Build the Scarlet artifacts
+        run: nix build --no-link -L .#scarlet-aarch64 .#scarlet-riscv64 .#scarlet-aarch64-vulkan
+
   scarlet:
     runs-on: ubuntu-latest
     strategy:

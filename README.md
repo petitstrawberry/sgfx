@@ -89,6 +89,23 @@ changes to avoid circular Git revisions between SGFX and external backends.
 See [dependencies and locked revisions](docs/reference.md#dependencies-and-locked-revisions)
 for the native source set, shared Rust type identity and workspace patch policy.
 
+## Scarlet artifacts
+
+The flake builds SGFX for Scarlet images with the Scarlet toolchain:
+
+| Package | Contents |
+| --- | --- |
+| `scarlet-aarch64`, `scarlet-riscv64` | The native runtime as `platforms/scarlet` stages it: `lib/sgfx/libsgfx_scarlet_virgl.so`, its loader configuration and the license |
+| `scarlet-aarch64-vulkan` | The Vulkan driver, `lib/libvulkan_sgfx.so` |
+
+```bash
+nix build .#scarlet-aarch64
+```
+
+A Scarlet image takes these as a flake input and composes them; it does not
+build SGFX itself. When `Cargo.lock` changes, update the vendor hash in
+`flake.nix`.
+
 ## Development
 
 All components that exchange SGFX IR must use one `sgfx-core` source identity.
