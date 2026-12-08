@@ -94,6 +94,7 @@
           scarlet-aarch64 = runtime "aarch64";
           scarlet-riscv64 = runtime "riscv64";
           scarlet-aarch64-vulkan = vulkan "aarch64";
+          scarlet-riscv64-vulkan = vulkan "riscv64";
         }
       );
     };
