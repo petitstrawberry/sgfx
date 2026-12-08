@@ -55,7 +55,7 @@
             inherit pkgs;
             name = "sgfx";
             lockFile = "${src}/Cargo.lock";
-            hash = "sha256-PZXylb1o3MH1D2QC2sQ767oPEyoH0OCbayngiwIZOfo=";
+            hash = "sha256-OIo4w7NMJdA3imOBfEGle4Drh6XXJ7lcTJliaZEVGCU=";
           };
           build =
             arch: args:
