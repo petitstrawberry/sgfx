@@ -21,11 +21,7 @@ pub(crate) fn discarded_color(
                 ir::TextureUsage::RENDER_ATTACHMENT,
             )
             .map_err(crate::resources::failure)?;
-            let id = rt
-                .table
-                .define_texture(desc)
-                .map_err(crate::resources::failure)?
-                .id();
+            let id = rt.define_texture(desc)?;
             rt.resources.depth_clear_colors.insert((width, height), id);
             id
         },

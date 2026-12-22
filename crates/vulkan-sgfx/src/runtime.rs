@@ -4,9 +4,10 @@ use std::rc::Rc;
 
 pub(crate) type BackendError = sgfx::Error;
 
-// Bound retained native resources while coalescing sequential void destruction
-// requests. Observing/materializing operations drain the batch before running.
-pub(crate) const IMAGE_RETIREMENT_BATCH: usize = 256;
+// Destroyed images are released together, once the GPU is idle. These bound
+// what they retain while it is busy; only exceeding them waits for it.
+const IMAGE_RETIREMENT_BATCH: usize = 256;
+const IMAGE_RETIREMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 const BUFFER_CACHE_CAPACITY: usize = 256;
 const BUFFER_CACHE_BYTES: u64 = 64 * 1024 * 1024;
@@ -45,7 +46,8 @@ pub(crate) struct Runtime {
     pub in_flight: std::sync::Arc<crate::api::InFlight>,
     pub device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub lost: bool,
-    pub(crate) retired_images: Vec<crate::images::Image>,
+    retired_images: Vec<crate::images::Image>,
+    retired_image_bytes: u64,
     cached_buffers: Vec<CachedBuffer>,
     cached_buffer_bytes: u64,
 }
@@ -78,6 +80,7 @@ impl Runtime {
             device_lost,
             lost: false,
             retired_images: Vec::new(),
+            retired_image_bytes: 0,
             cached_buffers: Vec::with_capacity(BUFFER_CACHE_CAPACITY),
             cached_buffer_bytes: 0,
         })
@@ -187,13 +190,49 @@ impl Runtime {
         self.retired_images
             .try_reserve(1)
             .map_err(|_| ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
-        self.retired_images
-            .push(self.resources.images.remove(&image).expect("checked image"));
+        let retired = self.resources.images.remove(&image).expect("checked image");
+        self.retired_image_bytes = self.retired_image_bytes.saturating_add(retired.byte_size());
+        self.retired_images.push(retired);
         self.resources.image_view_formats.remove(&image);
         Ok(())
     }
 
-    pub(crate) fn flush_retired_images(&mut self) -> Result<(), ash::vk::Result> {
+    pub(crate) fn retirement_is_due(&self) -> bool {
+        retirement_is_due(self.retired_images.len(), self.retired_image_bytes)
+    }
+
+    /// Release destroyed images if that does not wait for the GPU, or if they
+    /// retain too much. One destroyed image must not stall an unrelated call
+    /// until every accepted frame has completed.
+    pub(crate) fn reclaim_retired_images(&mut self) -> Result<(), ash::vk::Result> {
+        if self.retirement_is_due()
+            || (!self.retired_images.is_empty() && self.in_flight.is_empty())
+        {
+            self.flush_retired_images()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Define a texture, first releasing destroyed images if they occupy the
+    /// last identities.
+    pub(crate) fn define_texture(
+        &mut self,
+        desc: ir::TextureDesc,
+    ) -> Result<ir::TextureId, ash::vk::Result> {
+        match self.table.define_texture(desc) {
+            Ok(texture) => return Ok(texture.id()),
+            Err(ir::Error::ResourceLimitExceeded) if !self.retired_images.is_empty() => {}
+            Err(error) => return Err(crate::resources::failure(error)),
+        }
+        self.flush_retired_images()?;
+        self.table
+            .define_texture(desc)
+            .map(|texture| texture.id())
+            .map_err(crate::resources::failure)
+    }
+
+    fn flush_retired_images(&mut self) -> Result<(), ash::vk::Result> {
         if self.retired_images.is_empty() {
             return Ok(());
         }
@@ -214,6 +253,7 @@ impl Runtime {
             self.lost = true;
         } else {
             self.retired_images.clear();
+            self.retired_image_bytes = 0;
         }
         result
     }
@@ -254,6 +294,10 @@ impl Runtime {
         self.cached_buffers.clear();
         self.cached_buffer_bytes = 0;
     }
+}
+
+fn retirement_is_due(images: usize, bytes: u64) -> bool {
+    images >= IMAGE_RETIREMENT_BATCH || bytes >= IMAGE_RETIREMENT_BYTES
 }
 
 fn release_image_batch(
@@ -310,6 +354,15 @@ mod tests {
                 shared: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn destroyed_images_wait_for_the_gpu_only_when_they_retain_too_much() {
+        assert!(!retirement_is_due(0, 0));
+        // A window-sized scratch image during an animation.
+        assert!(!retirement_is_due(1, 2244 * 1564 * 4));
+        assert!(retirement_is_due(IMAGE_RETIREMENT_BATCH, 0));
+        assert!(retirement_is_due(1, IMAGE_RETIREMENT_BYTES));
     }
 
     #[test]

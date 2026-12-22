@@ -506,12 +506,9 @@ pub(crate) unsafe extern "system" fn create_swapchain(
         let mut images = Vec::with_capacity(image_count as usize);
         let mut physical_images = Vec::with_capacity(image_count as usize);
         for _ in 0..image_count {
-            let id = match runtime
-                .table
-                .define_texture(ir::TextureDesc::new(ir_format, size, usage).map_err(|_| INVALID)?)
-                .map_err(crate::resources::failure)
-            {
-                Ok(reference) => reference.id(),
+            let desc = ir::TextureDesc::new(ir_format, size, usage).map_err(|_| INVALID)?;
+            let id = match runtime.define_texture(desc) {
+                Ok(id) => id,
                 Err(error) => {
                     remove_swapchain_images(runtime, &images)?;
                     return Err(error);

@@ -130,11 +130,7 @@ pub(super) fn begin_owned(
                     | ir::TextureUsage::COPY_DST,
             )
             .map_err(crate::resources::failure)?;
-            let id = rt
-                .table
-                .define_texture(desc)
-                .map_err(crate::resources::failure)?
-                .id();
+            let id = rt.define_texture(desc)?;
             rt.resources.mip_render_targets.insert(key, id);
             id
         };
