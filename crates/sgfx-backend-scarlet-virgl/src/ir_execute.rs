@@ -29,6 +29,10 @@ use crate::ir::{
 };
 use crate::{Context, HandleError, Image, Queue, Submission, Texture};
 
+const MAX_PUSH_CONSTANTS: usize = ir::MAX_PUSH_CONSTANT_BYTES as usize;
+/// Vertex and fragment push-constant bytes.
+type GraphicsPushConstants = [[u8; MAX_PUSH_CONSTANTS]; 2];
+
 /// An IR feature that the active backend facade cannot lower faithfully yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsupportedIrFeature {
@@ -1814,7 +1818,7 @@ struct ActivePass<'r> {
     uniforms: Option<DrawUniforms>,
     scissor: Option<ir::PixelRect>,
     viewport: Option<ir::Viewport>,
-    push_constants: [[u8; 128]; 2],
+    push_constants: GraphicsPushConstants,
 }
 
 /// Resource operations needed while lowering commands. This remains separate
@@ -1918,7 +1922,7 @@ impl PlanResourceAccess for IrResources {
 struct ProgrammableDrawKey<'r> {
     pipeline: ir::ProgrammableRenderPipelineRef<'r>,
     bind_groups: [Option<ir::BindGroupRef<'r>>; ir::MAX_BIND_GROUPS],
-    push_constants: [[u8; 128]; 2],
+    push_constants: GraphicsPushConstants,
 }
 
 struct ProgrammableDrawCache<'r> {
@@ -2785,7 +2789,7 @@ impl<'plan> ExecutionPlan<'plan> {
                         constants_scratch: Vec::new(),
                         #[cfg(feature = "programmable")]
                         textures_scratch: Vec::new(),
-                        push_constants: [[0; 128]; 2],
+                        push_constants: [[0; MAX_PUSH_CONSTANTS]; 2],
                         bind_groups: [None; ir::MAX_BIND_GROUPS],
                         vertex_buffer: None,
                         vertex_buffers: [None; 8],
@@ -2851,7 +2855,7 @@ impl<'plan> ExecutionPlan<'plan> {
                     let start = *offset as usize;
                     let end = start
                         .checked_add(data.len())
-                        .filter(|&end| end <= 128)
+                        .filter(|&end| end <= MAX_PUSH_CONSTANTS)
                         .ok_or(ir::Error::OutOfBounds)?;
                     for (stage, flag) in [ir::ShaderStages::VERTEX, ir::ShaderStages::FRAGMENT]
                         .into_iter()

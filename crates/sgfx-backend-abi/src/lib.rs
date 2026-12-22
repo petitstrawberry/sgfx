@@ -227,6 +227,9 @@ pub const GLOBAL_RESOURCE_BARRIERS: u64 = 1 << 26;
 /// external producers, host visibility, GPU completion or presentation.
 /// Older drivers omit this bit and retain explicit submission/synchronization.
 pub const IMPLICIT_RESOURCE_BARRIERS: u64 = 1 << 27;
+/// Up to 1024 bytes of push constants. Always accompanies `PUSH_CONSTANTS_128`,
+/// so a frontend that does not know this bit keeps the smaller limit.
+pub const PUSH_CONSTANTS_1024: u64 = 1 << 28;
 
 /// Optional timing extension; existing v2 table layouts remain unchanged.
 pub const TIMESTAMP_ENTRY: &[u8] = b"sgfx_backend_get_timestamp_api_v2\0";

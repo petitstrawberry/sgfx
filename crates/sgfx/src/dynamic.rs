@@ -136,6 +136,9 @@ impl Capabilities {
     pub fn supports_push_constants_128(self) -> bool {
         self.0 & abi::PUSH_CONSTANTS_128 != 0
     }
+    pub fn supports_push_constants_1024(self) -> bool {
+        self.0 & abi::PUSH_CONSTANTS_1024 != 0
+    }
     pub fn supports_color_attachments_8(self) -> bool {
         self.0 & abi::COLOR_ATTACHMENTS_8 != 0
     }

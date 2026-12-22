@@ -195,6 +195,7 @@ unsafe extern "C" fn open(path: Span<u8>, out: *mut Object, caps: *mut u64) -> i
                     | abi::SRGB_TEXTURE_VIEWS
                     | abi::EXTENDED_VERTEX_FORMATS
                     | abi::PUSH_CONSTANTS_128
+                    | abi::PUSH_CONSTANTS_1024
                     | abi::COLOR_ATTACHMENTS_8
             } else {
                 0

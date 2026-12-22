@@ -718,16 +718,29 @@ var<push_constant> push: Push;
 
 #[test]
 fn push_constant_limits_are_checked_before_emitting_a_shader() {
-    let source = r#"
-struct Push { a: mat4x4<f32>, b: mat4x4<f32>, c: vec4<f32> };
+    let source = |vectors: u32| {
+        format!(
+            r#"
+struct Push {{ values: array<vec4<f32>, {vectors}> }};
 var<push_constant> push: Push;
-@vertex fn main(@location(0) p: vec4<f32>) -> @builtin(position) vec4<f32> {
-    return push.a * p + push.b * p + push.c;
-}"#;
-    for module in [wgsl(source), spirv(source)] {
+@vertex fn main(@location(0) p: vec4<f32>) -> @builtin(position) vec4<f32> {{
+    return p + push.values[{}];
+}}"#,
+            vectors - 1
+        )
+    };
+    let largest = source(64);
+    for module in [wgsl(&largest), spirv(&largest)] {
+        let shader = compile_shader(&module, ShaderStage::Vertex, "main").unwrap();
+        let push = shader.push_constants.unwrap();
+        assert_eq!((push.first_register, push.size), (0, 1024));
+        assert!(shader.tgsi.contains("CONST[63]"));
+    }
+    let oversized = source(65);
+    for module in [wgsl(&oversized), spirv(&oversized)] {
         let error = compile_shader(&module, ShaderStage::Vertex, "main").unwrap_err();
         assert!(
-            error.0.contains("push-constant block exceeds 128 bytes"),
+            error.0.contains("push-constant block exceeds 1024 bytes"),
             "{error}"
         );
     }

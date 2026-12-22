@@ -1912,7 +1912,7 @@ mod tests {
         let mut key = ProgrammableDrawKey {
             pipeline: pipeline_ref,
             bind_groups: [None; ir::MAX_BIND_GROUPS],
-            push_constants: [[0; 128]; 2],
+            push_constants: [[0; MAX_PUSH_CONSTANTS]; 2],
         };
         key.bind_groups[0] = Some(group);
         let snapshot = Rc::new(driver::IrProgrammableDraw {

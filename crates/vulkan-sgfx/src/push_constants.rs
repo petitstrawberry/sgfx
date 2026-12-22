@@ -8,23 +8,34 @@ const STAGES: [ir::ShaderStages; 3] = [
     ir::ShaderStages::COMPUTE,
 ];
 const LENGTH: usize = ir::MAX_PUSH_CONSTANT_BYTES as usize;
+const WORDS: usize = LENGTH / 4;
+/// No update has written this word yet.
+const UNSET: u16 = 0;
 
+/// Vulkan updates and ranges are four-byte aligned, so ownership is tracked per
+/// word. Resolving a recording copies this state; keep it small.
 #[derive(Clone)]
 pub(crate) struct PushConstants {
     bytes: [[u8; LENGTH]; 3],
-    owners: [[Option<usize>; LENGTH]; 3],
+    /// One more than the index in `layouts`, or `UNSET`.
+    owners: [[u16; WORDS]; 3],
     layouts: Vec<Vec<ir::PushConstantRange>>,
 }
 impl Default for PushConstants {
     fn default() -> Self {
         Self {
             bytes: [[0; LENGTH]; 3],
-            owners: [[None; LENGTH]; 3],
+            owners: [[UNSET; WORDS]; 3],
             layouts: Vec::new(),
         }
     }
 }
 impl PushConstants {
+    fn owner(&self, ranges: &[ir::PushConstantRange]) -> Option<u16> {
+        let index = self.layouts.iter().position(|stored| stored == ranges)?;
+        u16::try_from(index + 1).ok()
+    }
+
     /// Validate and update the bytes, returning whether their values or layout
     /// ownership changed. Repeating an identical update needs no new snapshot.
     pub fn update(
@@ -38,23 +49,25 @@ impl PushConstants {
             .validate_push_constants(stages, offset, data)
             .map_err(crate::resources::failure)?;
         let ranges = layout.push_constant_ranges();
-        let owner = match self.layouts.iter().position(|stored| stored == ranges) {
-            Some(index) => index,
+        let owner = match self.owner(ranges) {
+            Some(owner) => owner,
             None => {
+                let owner = u16::try_from(self.layouts.len() + 1)
+                    .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
                 self.layouts.push(ranges.to_vec());
-                self.layouts.len() - 1
+                owner
             }
         };
         let range = offset as usize..offset as usize + data.len();
+        let words = range.start / 4..range.end / 4;
         let mut changed = false;
         for (index, stage) in STAGES.into_iter().enumerate() {
             if stages.contains(stage) {
-                changed |= self.bytes[index][range.clone()] != *data
-                    || self.owners[index][range.clone()]
-                        .iter()
-                        .any(|previous| *previous != Some(owner));
-                self.bytes[index][range.clone()].copy_from_slice(data);
-                self.owners[index][range.clone()].fill(Some(owner));
+                let bytes = &mut self.bytes[index][range.clone()];
+                let owners = &mut self.owners[index][words.clone()];
+                changed |= *bytes != *data || owners.iter().any(|previous| *previous != owner);
+                bytes.copy_from_slice(data);
+                owners.fill(owner);
             }
         }
         Ok(changed)
@@ -67,6 +80,8 @@ impl PushConstants {
         layout: &ir::PipelineLayoutDesc,
     ) -> Result<Vec<ir::OwnedCommand>, vk::Result> {
         let ranges = layout.push_constant_ranges();
+        // Stored layouts are unique, so one index identifies compatible words.
+        let compatible = self.owner(ranges);
         let mut boundaries = ranges
             .iter()
             .flat_map(|range| [range.offset(), range.offset() + range.size()])
@@ -87,23 +102,27 @@ impl PushConstants {
                 continue;
             }
             let mut bytes = vec![0; (end - start) as usize];
-            let mut known = vec![false; bytes.len()];
+            let mut known = [false; WORDS];
             for (index, stage) in STAGES.into_iter().enumerate() {
                 if !stages.contains(stage) {
                     continue;
                 }
-                for byte in start as usize..end as usize {
-                    if let Some(owner) = self.owners[index][byte] {
-                        if self.layouts[owner] != ranges {
-                            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
-                        }
-                        let destination = byte - start as usize;
-                        if known[destination] && bytes[destination] != self.bytes[index][byte] {
-                            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
-                        }
-                        bytes[destination] = self.bytes[index][byte];
-                        known[destination] = true;
+                let words = start as usize / 4..end as usize / 4;
+                let source = self.bytes[index][start as usize..end as usize].chunks_exact(4);
+                for (((word, owner), source), destination) in words
+                    .clone()
+                    .zip(&self.owners[index][words])
+                    .zip(source)
+                    .zip(bytes.chunks_exact_mut(4))
+                {
+                    if *owner == UNSET {
+                        continue;
                     }
+                    if Some(*owner) != compatible || (known[word] && *destination != *source) {
+                        return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+                    }
+                    destination.copy_from_slice(source);
+                    known[word] = true;
                 }
             }
             commands.push(ir::OwnedCommand::SetPushConstants {
@@ -190,6 +209,26 @@ mod tests {
         );
         assert!(state.update(&layout, STAGES[0], 0, &[9; 4]).is_err());
     }
+    #[test]
+    fn the_full_range_is_tracked_with_compact_state() {
+        let limit = ir::MAX_PUSH_CONSTANT_BYTES;
+        let layout = layout(&[(STAGES[0] | STAGES[1], 0, limit)]);
+        let mut state = PushConstants::default();
+        let data = (0..limit).map(|byte| byte as u8).collect::<Vec<_>>();
+        let stages = STAGES[0] | STAGES[1];
+        assert!(state.update(&layout, stages, 0, &data).unwrap());
+        assert!(!state.update(&layout, stages, 0, &data).unwrap());
+        assert!(state.update(&layout, stages, limit - 4, &[9; 4]).unwrap());
+        let mut expected = data;
+        expected[limit as usize - 4..].fill(9);
+        assert_eq!(
+            values(&state.snapshot(&layout).unwrap()),
+            vec![(stages, 0, expected)]
+        );
+        assert!(state.update(&layout, stages, limit, &[0; 4]).is_err());
+        assert!(size_of::<PushConstants>() <= 5 * 1024);
+    }
+
     #[test]
     fn incompatible_layouts_do_not_disturb_old_bytes_but_cannot_supply_active_ranges() {
         let first = layout(&[(STAGES[1], 0, 16)]);

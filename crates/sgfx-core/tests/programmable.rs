@@ -201,11 +201,17 @@ fn push_constant_ranges_validate_alignment_limits_and_stage_overlap() {
         (ShaderStages::VERTEX, 2, 4, Error::InvalidDescriptor),
         (ShaderStages::VERTEX, 0, 6, Error::InvalidDescriptor),
         (ShaderStages::VERTEX, 0, 0, Error::InvalidDescriptor),
-        (ShaderStages::VERTEX, 128, 4, Error::OutOfBounds),
+        (
+            ShaderStages::VERTEX,
+            MAX_PUSH_CONSTANT_BYTES,
+            4,
+            Error::OutOfBounds,
+        ),
         (ShaderStages::VERTEX, u32::MAX - 3, 4, Error::Overflow),
     ] {
         assert_eq!(PushConstantRange::new(stages, offset, size), Err(expected));
     }
+    assert!(PushConstantRange::new(ShaderStages::VERTEX, 0, MAX_PUSH_CONSTANT_BYTES).is_ok());
     let vertex = PushConstantRange::new(ShaderStages::VERTEX, 0, 64).unwrap();
     let fragment = PushConstantRange::new(ShaderStages::FRAGMENT, 0, 16).unwrap();
     let layout = PipelineLayoutDesc::new(vec![])

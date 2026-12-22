@@ -535,7 +535,7 @@ upload level, `blit_texture` scales complete matching-format color levels, and
 `ResourceBarrier::TextureMip` checks independent level dependencies. Sampler
 mip filtering and finite nonnegative LOD clamps are explicit descriptor state.
 `OwnedCommand` has 26 variants, including owned mip uploads and blits. Pipeline
-layouts and `SetPushConstants` carry up to 128 checked, stage-specific bytes.
+layouts and `SetPushConstants` carry up to 1024 checked, stage-specific bytes.
 Actual backend support remains capability-dependent.
 
 MRT, texture arrays/3D images, multisampling, descriptor arrays/indexing, dynamic

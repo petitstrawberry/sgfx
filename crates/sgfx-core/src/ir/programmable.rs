@@ -7,8 +7,8 @@ use alloc::{string::String, vec::Vec};
 pub const MAX_BIND_GROUPS: usize = 4;
 /// Maximum bindings in a descriptor set.
 pub const MAX_BINDINGS_PER_GROUP: usize = 32;
-/// Maximum portable push-constant byte range. Backends may expose a lower limit.
-pub const MAX_PUSH_CONSTANT_BYTES: u32 = 128;
+/// Maximum push-constant byte range. Backends commonly expose a lower limit.
+pub const MAX_PUSH_CONSTANT_BYTES: u32 = 1024;
 
 /// A byte range visible to one or more shader stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
