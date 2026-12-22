@@ -29,6 +29,10 @@ use crate::ir::{
 };
 use crate::{Context, HandleError, Image, Queue, Submission, Texture};
 
+const MAX_PUSH_CONSTANTS: usize = ir::MAX_PUSH_CONSTANT_BYTES as usize;
+/// Vertex and fragment push-constant bytes.
+type GraphicsPushConstants = [[u8; MAX_PUSH_CONSTANTS]; 2];
+
 /// An IR feature that the active backend facade cannot lower faithfully yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsupportedIrFeature {
@@ -1814,7 +1818,7 @@ struct ActivePass<'r> {
     uniforms: Option<DrawUniforms>,
     scissor: Option<ir::PixelRect>,
     viewport: Option<ir::Viewport>,
-    push_constants: [[u8; 128]; 2],
+    push_constants: GraphicsPushConstants,
 }
 
 /// Resource operations needed while lowering commands. This remains separate
@@ -1918,7 +1922,7 @@ impl PlanResourceAccess for IrResources {
 struct ProgrammableDrawKey<'r> {
     pipeline: ir::ProgrammableRenderPipelineRef<'r>,
     bind_groups: [Option<ir::BindGroupRef<'r>>; ir::MAX_BIND_GROUPS],
-    push_constants: [[u8; 128]; 2],
+    push_constants: GraphicsPushConstants,
 }
 
 struct ProgrammableDrawCache<'r> {
@@ -2785,7 +2789,7 @@ impl<'plan> ExecutionPlan<'plan> {
                         constants_scratch: Vec::new(),
                         #[cfg(feature = "programmable")]
                         textures_scratch: Vec::new(),
-                        push_constants: [[0; 128]; 2],
+                        push_constants: [[0; MAX_PUSH_CONSTANTS]; 2],
                         bind_groups: [None; ir::MAX_BIND_GROUPS],
                         vertex_buffer: None,
                         vertex_buffers: [None; 8],
@@ -2851,7 +2855,7 @@ impl<'plan> ExecutionPlan<'plan> {
                     let start = *offset as usize;
                     let end = start
                         .checked_add(data.len())
-                        .filter(|&end| end <= 128)
+                        .filter(|&end| end <= MAX_PUSH_CONSTANTS)
                         .ok_or(ir::Error::OutOfBounds)?;
                     for (stage, flag) in [ir::ShaderStages::VERTEX, ir::ShaderStages::FRAGMENT]
                         .into_iter()
@@ -3534,6 +3538,9 @@ fn append_draw(pass: &mut ActivePass<'_>, draw: DecodedDraw) -> Result<(), IrSub
 const IR_COMMAND_TRANSPORT_BYTES: usize = 64 * 1024;
 const IR_COMMAND_FIXED_BUDGET: usize = 6 * 1024;
 const IR_DRAW_COMMAND_BUDGET: usize = 256;
+// First-use blend, rasterizer and depth-stencil objects plus binding them, the
+// shaders and the vertex elements.
+const IR_PIPELINE_SWITCH_BUDGET: usize = 256;
 const IR_INLINE_VERTEX_BYTES: usize = 10 * core::mem::size_of::<f32>();
 
 // This draw-count guard complements the byte budget and bounds planner work
@@ -3596,23 +3603,49 @@ fn programmable_draw_bytes(draw: &driver::IrProgrammableDraw) -> Option<usize> {
         .checked_add(draw.storage_buffers.len().checked_mul(80)?)
 }
 
+/// Worst-case command bytes of consecutive programmable draws in one packet.
+///
+/// Draws may use different pipelines: a renderer that alternates between a few
+/// of them must not pay for a complete pass setup at every draw.
+#[derive(Default)]
+struct ProgrammableChunkBudget {
+    bytes: usize,
+    pipeline: Option<Rc<driver::IrProgrammablePipeline>>,
+}
+
+impl ProgrammableChunkBudget {
+    /// Bytes needed once `draw` follows the draws already pushed.
+    fn bytes_with(&self, draw: &IrDraw) -> Option<usize> {
+        let programmable = draw.programmable.as_ref()?;
+        // Shader creation is staged separately using VirGL continuation packets.
+        // Reserve surfaces, pipeline state and vertex elements once per chunk.
+        let (used, switched) = match &self.pipeline {
+            None => (2 * IR_COMMAND_FIXED_BUDGET + 128, false),
+            Some(pipeline) => (self.bytes, !Rc::ptr_eq(pipeline, &programmable.pipeline)),
+        };
+        used.checked_add(programmable_draw_bytes(programmable)?)?
+            .checked_add(if switched {
+                IR_PIPELINE_SWITCH_BUDGET
+            } else {
+                0
+            })
+    }
+
+    fn push(&mut self, draw: &IrDraw) -> Option<()> {
+        self.bytes = self.bytes_with(draw)?;
+        self.pipeline = Some(Rc::clone(&draw.programmable.as_ref()?.pipeline));
+        Some(())
+    }
+}
+
 fn programmable_chunk_bytes<'draw>(
     draws: impl IntoIterator<Item = &'draw IrDraw>,
 ) -> Option<usize> {
-    let mut draws = draws.into_iter();
-    let first = draws.next()?.programmable.as_ref()?;
-    // Shader creation is staged separately using VirGL continuation packets.
-    // Reserve surfaces, pipeline state and vertex elements once per pass chunk.
-    let mut bytes = 2 * IR_COMMAND_FIXED_BUDGET + 128;
-    bytes = bytes.checked_add(programmable_draw_bytes(first)?)?;
+    let mut budget = ProgrammableChunkBudget::default();
     for draw in draws {
-        let programmable = draw.programmable.as_ref()?;
-        if !Rc::ptr_eq(&first.pipeline, &programmable.pipeline) {
-            return None;
-        }
-        bytes = bytes.checked_add(programmable_draw_bytes(programmable)?)?;
+        budget.push(draw)?;
     }
-    Some(bytes)
+    budget.pipeline.is_some().then_some(budget.bytes)
 }
 
 fn split_pass<'data>(
@@ -3631,14 +3664,17 @@ fn split_pass<'data>(
     } = pass.submission;
     let mut chunks = Vec::new();
     let mut chunk_vertices = Vec::new();
-    let mut chunk_draws = Vec::new();
+    let mut chunk_draws: Vec<IrDraw> = Vec::new();
     let mut first_chunk = true;
+    let mut programmable_budget = ProgrammableChunkBudget::default();
 
     for draw in draws {
         let flush = !chunk_draws.is_empty()
             && if draw.programmable.is_some() {
                 chunk_draws.len() >= MAX_IR_DRAWS_PER_SUBMISSION
-                    || programmable_chunk_bytes(chunk_draws.iter().chain(core::iter::once(&draw)))
+                    || chunk_draws[0].programmable.is_none()
+                    || programmable_budget
+                        .bytes_with(&draw)
                         .is_none_or(|bytes| bytes > IR_COMMAND_TRANSPORT_BYTES)
             } else {
                 chunk_draws[0].programmable.is_some()
@@ -3663,11 +3699,15 @@ fn split_pass<'data>(
                 first_chunk,
             )?;
             first_chunk = false;
+            programmable_budget = ProgrammableChunkBudget::default();
         }
         if draw.programmable.is_some() {
             // A conservative first-use estimate may exceed the budget for an
             // already materialized pipeline. Keep the original single-draw
             // path; the packet encoder still checks its actual byte length.
+            programmable_budget
+                .push(&draw)
+                .ok_or(IrSubmitError::InvalidVertexData)?;
             chunk_draws
                 .try_reserve(1)
                 .map_err(|_| IrSubmitError::OutOfMemory)?;
@@ -7426,20 +7466,38 @@ mod tests {
                 .iter()
                 .all(|draw| draw.programmable.is_none())
         );
-        assert!(
-            chunks[1]
-                .submission
-                .draws
-                .iter()
-                .all(|draw| Rc::ptr_eq(&draw.programmable.as_ref().unwrap().pipeline, &first))
-        );
-        assert!(
-            chunks[2]
-                .submission
-                .draws
-                .iter()
-                .all(|draw| Rc::ptr_eq(&draw.programmable.as_ref().unwrap().pipeline, &second))
-        );
+        let pipelines: Vec<_> = chunks[1]
+            .submission
+            .draws
+            .iter()
+            .map(|draw| draw.programmable.as_ref().unwrap().pipeline.slot)
+            .collect();
+        assert_eq!(pipelines, [0, 0, 1, 1]);
+        assert_eq!(chunks.len(), 4);
+    }
+
+    #[cfg(feature = "programmable")]
+    #[test]
+    fn alternating_programmable_pipelines_share_bounded_chunks() {
+        let pipelines = [programmable_pipeline(0), programmable_pipeline(1)];
+        let draws = (0..130)
+            .map(|marker| programmable_draw(&pipelines[marker % 2], marker))
+            .collect();
+        let chunks = split_pass(execution_pass(Vec::new(), draws)).unwrap();
+        assert!(chunks.len() < 130 / 8);
+        let mut markers = Vec::new();
+        for chunk in &chunks {
+            let draws = &chunk.submission.draws;
+            assert!(draws.len() <= MAX_IR_DRAWS_PER_SUBMISSION);
+            assert!(programmable_chunk_bytes(draws).unwrap() <= IR_COMMAND_TRANSPORT_BYTES);
+            for draw in draws {
+                let programmable = draw.programmable.as_ref().unwrap();
+                let marker = programmable.constants[0].words[0] as usize;
+                assert_eq!(programmable.pipeline.slot, marker % 2);
+                markers.push(marker);
+            }
+        }
+        assert_eq!(markers, (0..130).collect::<Vec<_>>());
     }
 
     #[cfg(feature = "programmable")]

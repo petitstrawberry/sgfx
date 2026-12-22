@@ -54,10 +54,10 @@ Canonical IR adds `SetViewport`, `SetPushConstants`, `WriteTextureMip` and
 descriptors carry checked mip counts/extents/total sizes, sampler descriptors
 carry mip filtering/LOD clamps, and `TextureMip` barriers synchronize selected
 levels independently. Pipeline layouts declare validated, stage-specific
-push-constant ranges, bounded to 128 bytes. Incremental updates retain owned
+push-constant ranges, bounded to 1024 bytes. Incremental updates retain owned
 bytes and compatible-layout information at every draw and dispatch. Metal
 executes push constants. Native VirGL flattens each stage's push-constant block
-after its UBO constants, with an owned snapshot per draw and a 128-byte limit.
+after its UBO constants, with an owned snapshot per draw and a 1024-byte limit.
 Its mip, sampler and strip changes extend the backend's internal command data;
 they reuse the already canonical IR commands and require no new public IR fork.
 The maximum IR bind-group entries increase from 16 to 32 to accommodate the

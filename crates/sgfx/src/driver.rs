@@ -1711,6 +1711,7 @@ struct DynamicFeatures {
     rgba8_attachments: bool,
     blits: bool,
     push_constants_128: bool,
+    push_constants_1024: bool,
     color_attachments_8: bool,
     compute_buffers: bool,
     anisotropy_16: bool,
@@ -1742,6 +1743,7 @@ impl From<crate::dynamic::Capabilities> for DynamicFeatures {
             rgba8_attachments: capabilities.supports_rgba8_color_attachment(),
             blits: capabilities.supports_image_blits(),
             push_constants_128: capabilities.supports_push_constants_128(),
+            push_constants_1024: capabilities.supports_push_constants_1024(),
             color_attachments_8: capabilities.supports_color_attachments_8(),
             compute_buffers: capabilities.supports_compute_buffers(),
             anisotropy_16: capabilities.supports_anisotropy_16(),
@@ -1791,10 +1793,13 @@ fn dynamic_capabilities(features: DynamicFeatures) -> Capabilities {
         global_resource_barriers: features.global_resource_barriers,
         implicit_resource_barriers: features.implicit_resource_barriers,
         limits: Limits {
-            max_push_constants_size: if programmable && features.push_constants_128 {
-                128
-            } else {
-                0
+            max_push_constants_size: match (
+                programmable && features.push_constants_128,
+                features.push_constants_1024,
+            ) {
+                (true, true) => 1024,
+                (true, false) => 128,
+                (false, _) => 0,
             },
             max_image_dimension_2d: 4096,
             max_image_mip_levels: if features.mips { 13 } else { 1 },
@@ -2108,6 +2113,26 @@ mod tests {
             Err(Error::BackendUnavailable(BackendKind::Metal))
         ));
     }
+    #[test]
+    fn large_push_constants_require_both_backend_flags() {
+        let limit = |push_constants_128, push_constants_1024| {
+            dynamic_capabilities(DynamicFeatures {
+                rendering: true,
+                programmable: true,
+                push_constants_128,
+                push_constants_1024,
+                ..Default::default()
+            })
+            .limits()
+            .max_push_constants_size
+        };
+        assert_eq!(limit(false, false), 0);
+        assert_eq!(limit(true, false), 128);
+        assert_eq!(limit(false, true), 0);
+        assert_eq!(limit(true, true), 1024);
+        assert_eq!(limit(true, true), ir::MAX_PUSH_CONSTANT_BYTES);
+    }
+
     #[test]
     fn implicit_barriers_require_an_explicit_backend_guarantee() {
         let old = dynamic_capabilities(DynamicFeatures {

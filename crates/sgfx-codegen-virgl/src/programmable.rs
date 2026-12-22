@@ -11,7 +11,8 @@ use naga::{
     ScalarKind as K, Statement as S, TypeInner as T,
 };
 use sgfx_core::ir::{
-    ShaderModuleDesc, ShaderSource, ShaderStage, TextureViewDimension, VertexFormat,
+    MAX_PUSH_CONSTANT_BYTES, ShaderModuleDesc, ShaderSource, ShaderStage, TextureViewDimension,
+    VertexFormat,
 };
 
 type Result<T> = core::result::Result<T, ShaderCompileError>;
@@ -1263,8 +1264,8 @@ impl<'a> Compiler<'a> {
         if let Some(handle) = push_constant_handle {
             let ty = self.module.global_variables[handle].ty;
             let size = layouter[ty].size;
-            if size == 0 || size > 128 {
-                return Err(unsupported("push-constant block exceeds 128 bytes"));
+            if size == 0 || size > MAX_PUSH_CONSTANT_BYTES {
+                return Err(unsupported("push-constant block exceeds 1024 bytes"));
             }
             let first_register = next_constant_register;
             next_constant_register = next_constant_register

@@ -32,7 +32,9 @@ enum sgfx_capability {
     SGFX_IMAGE_BLITS = 32768, SGFX_PUSH_CONSTANTS_128 = 65536,
     SGFX_COLOR_ATTACHMENTS_8 = 131072,
     /* Validated ordinary transitions are implicit on one ordered queue only. */
-    SGFX_IMPLICIT_RESOURCE_BARRIERS = 134217728
+    SGFX_IMPLICIT_RESOURCE_BARRIERS = 134217728,
+    /* Always accompanies SGFX_PUSH_CONSTANTS_128. */
+    SGFX_PUSH_CONSTANTS_1024 = 268435456
 };
 typedef void *sgfx_object;
 #define SGFX_CPU_AARCH64_LSE UINT64_C(1)

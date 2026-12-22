@@ -200,8 +200,8 @@ impl<'a> Plan<'a> {
         let mut active = false;
         let mut pipeline = None;
         let mut groups = [None; 4];
-        let mut push = [0u8; 128];
-        let mut push_set = [false; 128];
+        let mut push = [0u8; MAX_PUSH_CONSTANTS];
+        let mut push_set = [false; MAX_PUSH_CONSTANTS];
         #[cfg(feature = "backend-abi")]
         let mut sequence = commands.command_reader();
         #[cfg(not(feature = "backend-abi"))]
@@ -264,7 +264,7 @@ impl<'a> Plan<'a> {
                     let start = *offset as usize;
                     let end = start
                         .checked_add(data.len())
-                        .filter(|&n| n <= 128)
+                        .filter(|&n| n <= MAX_PUSH_CONSTANTS)
                         .ok_or(ir::Error::OutOfBounds)?;
                     push[start..end].copy_from_slice(data);
                     push_set[start..end].fill(true);

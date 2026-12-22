@@ -408,17 +408,12 @@ unsafe extern "system" fn create_image(
             .map_err(|_| UNSUPPORTED)?
             .with_dimension_1d(dimension_1d)
             .map_err(|_| UNSUPPORTED)?;
-        let id = runtime
-            .table
-            .define_texture(desc)
-            .inspect_err(|error| {
-                eprintln!(
-                    "[SGFX Vulkan] image resource definition failed: {error:?} live_images={}",
-                    runtime.resources.images.len()
-                )
-            })
-            .map_err(crate::resources::failure)?
-            .id();
+        let id = runtime.define_texture(desc).inspect_err(|error| {
+            eprintln!(
+                "[SGFX Vulkan] image resource definition failed: {error:?} live_images={}",
+                runtime.resources.images.len()
+            )
+        })?;
         let handle = vk::Image::from_raw(next_id());
         if let Some(formats) = view_formats {
             runtime.resources.image_view_formats.insert(handle, formats);

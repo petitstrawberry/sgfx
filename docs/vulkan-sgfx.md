@@ -68,9 +68,10 @@ remain incomplete.
   Scalar 32-bit specialization expressions are frozen before Naga parsing;
   unsupported expression operations return an error. Combined image samplers
   can pass through shader helper functions, including comparison sampling.
-- Stage-specific push constants up to 128 bytes on capable Metal and native
+- Stage-specific push constants up to 1024 bytes on capable Metal and native
   programmable VirGL adapters, with incremental updates and a value snapshot
-  per draw/dispatch. VirGL stores its stage snapshot after UBO constants.
+  per draw/dispatch. VirGL stores its stage snapshot after UBO constants. A
+  VirGL driver that does not report `PUSH_CONSTANTS_1024` offers 128 bytes.
 - Sampled RGBA8/BGRA8 mip chains on capable Metal adapters, checked per-mip
   uploads/barriers/readback, complete matching-format GPU mip blits with
   nearest/linear filtering, and sampler mip filtering/LOD clamps. Native VirGL
@@ -243,7 +244,7 @@ binds shader buffers and issues `LAUNCH_GRID` followed by a shader-buffer/update
 memory barrier and fenced GPU readback. It supports fixed workgroups with at
 most 128 invocations (`128,128,64` per-axis limits), `65535` groups per axis,
 invocation/workgroup IDs, four storage bindings of up to 256 KiB, 16 KiB uniforms
-and 128-byte push constants. Buffer allocations are bounded to 1 MiB; a stream
+and 1024-byte push constants. Buffer allocations are bounded to 1 MiB; a stream
 retains at most 64 MiB of buffer snapshots. Descriptor aliases share one physical
 allocation, and range checks suppress invalid writes and return zero on invalid
 reads. GPU writes update CPU shadows and invalidate cached buffer revisions, so

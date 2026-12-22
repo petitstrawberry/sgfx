@@ -426,12 +426,14 @@ fn run_device_operation<T>(
         Err(vk::Result::ERROR_DEVICE_LOST)
     } else {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Sequential destruction requests are void. Observing them first
+            // keeps their releases in one batch.
             if !void {
-                profile_work("worker::retire_images", || runtime.flush_retired_images())?;
+                profile_work("worker::retire_images", || runtime.reclaim_retired_images())?;
             }
             let result = op(runtime);
-            if runtime.retired_images.len() >= crate::runtime::IMAGE_RETIREMENT_BATCH {
-                profile_work("worker::retire_images", || runtime.flush_retired_images())?;
+            if runtime.retirement_is_due() {
+                profile_work("worker::retire_images", || runtime.reclaim_retired_images())?;
             }
             result
         }))
@@ -1201,6 +1203,8 @@ pub(crate) unsafe extern "system" fn queue_wait_idle(queue: vk::Queue) -> vk::Re
 }
 
 fn wait_idle(driver: &Driver) -> VkResult<()> {
+    // First, so that the call finds the GPU idle and releases destroyed images.
+    driver.pending.wait();
     call(driver, |runtime| {
         if runtime.lost {
             Err(vk::Result::ERROR_DEVICE_LOST)
@@ -1208,7 +1212,6 @@ fn wait_idle(driver: &Driver) -> VkResult<()> {
             Ok(())
         }
     })?;
-    driver.pending.wait();
     if driver.lost.load(Ordering::Acquire) {
         Err(vk::Result::ERROR_DEVICE_LOST)
     } else {
