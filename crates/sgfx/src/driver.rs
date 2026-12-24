@@ -1811,7 +1811,7 @@ fn dynamic_capabilities(features: DynamicFeatures) -> Capabilities {
                 0
             },
             max_bound_descriptor_sets: if programmable { 4 } else { 0 },
-            max_uniform_buffers_per_stage: if programmable { 12 } else { 0 },
+            max_uniform_buffers_per_stage: if programmable { 15 } else { 0 },
             max_storage_buffers_per_stage: if read_only_storage || compute { 4 } else { 0 },
             max_storage_images_per_stage: 0,
             max_vertex_attributes: if programmable { 16 } else { 0 },

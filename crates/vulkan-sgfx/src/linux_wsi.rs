@@ -13,6 +13,7 @@ unsafe extern "C" {
     fn sgfx_wayland_supported(display: *mut c_void) -> i32;
     fn sgfx_wayland_register(ctx: *mut c_void, handle: i32, width: u32, height: u32) -> i32;
     fn sgfx_wayland_dispatch(ctx: *mut c_void) -> i32;
+    fn sgfx_wayland_frame_ready(ctx: *mut c_void) -> i32;
     fn sgfx_wayland_available(ctx: *mut c_void, index: u32) -> i32;
     fn sgfx_wayland_present(ctx: *mut c_void, index: u32, width: u32, height: u32) -> i32;
 }
@@ -119,6 +120,15 @@ impl Window {
             Self::Display(window) => window.available(index),
             Self::Wayland(window) => unsafe {
                 sgfx_wayland_available(window.ctx as *mut c_void, index as u32) > 0
+            },
+        }
+    }
+    /// The compositor has shown the previous FIFO frame.
+    pub fn frame_ready(&self) -> bool {
+        match self {
+            Self::Display(_) => true,
+            Self::Wayland(window) => unsafe {
+                sgfx_wayland_frame_ready(window.ctx as *mut c_void) > 0
             },
         }
     }

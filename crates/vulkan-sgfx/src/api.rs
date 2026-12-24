@@ -169,6 +169,8 @@ struct Driver {
     queue_sender: mpsc::SyncSender<queue::Request>,
     queue_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     timeline_enabled: bool,
+    #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+    egl_presentation: bool,
     synchronization2_enabled: bool,
     dynamic_rendering_enabled: bool,
     host_query_reset_enabled: bool,
@@ -1089,6 +1091,8 @@ pub(crate) unsafe extern "system" fn create_device(
         queue_sender,
         queue_thread: Mutex::new(Some(queue_thread)),
         timeline_enabled,
+        #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+        egl_presentation: crate::instance::egl_presentation(physical),
         synchronization2_enabled,
         dynamic_rendering_enabled,
         host_query_reset_enabled,
@@ -1537,7 +1541,14 @@ impl Recording {
             descriptor_refs: Arc::default(),
         }
     }
+    /// Keep the first failure for vkEndCommandBuffer. Commands return no
+    /// result, so SGFX_VULKAN_TRACE names the one that was refused.
+    #[track_caller]
     fn fail(&mut self, e: vk::Result) {
+        if self.error.is_none() && std::env::var_os("SGFX_VULKAN_TRACE").is_some() {
+            let caller = std::panic::Location::caller();
+            eprintln!("[vulkan-sgfx] command refused at {caller}: {e:?}");
+        }
         self.error.get_or_insert(e);
     }
     fn reset(&mut self, release: bool) {
@@ -2614,6 +2625,7 @@ fn record(command: vk::CommandBuffer, recorded: RecordedCommand) {
     }
 }
 
+#[track_caller]
 fn record_error(command: vk::CommandBuffer, error: vk::Result) {
     let Ok(driver) = driver(command.as_raw(), Kind::Command) else {
         return;
@@ -3738,6 +3750,7 @@ unsafe extern "system" fn cmd_pipeline_barrier(
     image_count: u32,
     images: *const vk::ImageMemoryBarrier<'_>,
 ) {
+    let (source_stage, destination_stage) = barrier_stages(source_stage, destination_stage);
     if validate_pipeline_barrier_header(source_stage, destination_stage, flags).is_err() {
         record_error(command, vk::Result::ERROR_FEATURE_NOT_PRESENT);
         return;
@@ -3815,6 +3828,24 @@ fn same_queue_family(source: u32, destination: u32) -> bool {
     source == destination && matches!(source, 0 | vk::QUEUE_FAMILY_IGNORED)
 }
 
+/// With synchronization2 an empty stage mask waits for, or blocks, nothing.
+fn barrier_stages(
+    source: vk::PipelineStageFlags,
+    destination: vk::PipelineStageFlags,
+) -> (vk::PipelineStageFlags, vk::PipelineStageFlags) {
+    (
+        if source.is_empty() {
+            vk::PipelineStageFlags::TOP_OF_PIPE
+        } else {
+            source
+        },
+        if destination.is_empty() {
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE
+        } else {
+            destination
+        },
+    )
+}
 fn validate_pipeline_barrier_header(
     source_stage: vk::PipelineStageFlags,
     destination_stage: vk::PipelineStageFlags,
@@ -4205,15 +4236,38 @@ pub(crate) fn enqueue_presentation(
             ));
         }
     }
+    #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+    let (committed, receiver) = if driver.egl_presentation {
+        // FIFO throttling belongs to the presenting thread here. Submissions
+        // of other contexts on this device keep using the queue thread.
+        crate::wsi::wait_until_presentable(&packet)?;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(all(target_os = "linux", feature = "scarlet-wsi")))]
+    let committed = None;
     driver.pending.reserve_pending(1)?;
     if driver
         .queue_sender
-        .send(queue::Request::Present(Arc::clone(&driver), waits, packet))
+        .send(queue::Request::Present(
+            Arc::clone(&driver),
+            waits,
+            packet,
+            committed,
+        ))
         .is_err()
     {
         driver.pending.finish();
         driver.mark_lost();
         return Err(vk::Result::ERROR_DEVICE_LOST);
+    }
+    #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+    if let Some(receiver) = receiver {
+        return receiver
+            .recv()
+            .unwrap_or(Err(vk::Result::ERROR_DEVICE_LOST));
     }
     Ok(())
 }
@@ -5763,6 +5817,8 @@ mod tests {
             queue_sender: mpsc::sync_channel(4096).0,
             queue_thread: Mutex::new(None),
             timeline_enabled: true,
+            #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+            egl_presentation: false,
             synchronization2_enabled: true,
             dynamic_rendering_enabled: true,
             host_query_reset_enabled: false,
@@ -5844,6 +5900,8 @@ mod tests {
             queue_sender: mpsc::sync_channel(4096).0,
             queue_thread: Mutex::new(None),
             timeline_enabled: true,
+            #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+            egl_presentation: false,
             synchronization2_enabled: true,
             dynamic_rendering_enabled: true,
             host_query_reset_enabled: false,
@@ -5909,6 +5967,8 @@ mod tests {
             queue_sender: mpsc::sync_channel(4096).0,
             queue_thread: Mutex::new(None),
             timeline_enabled: true,
+            #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+            egl_presentation: false,
             synchronization2_enabled: true,
             dynamic_rendering_enabled: true,
             host_query_reset_enabled: false,
@@ -6112,6 +6172,8 @@ mod fence_notification_tests {
             queue_sender: mpsc::sync_channel(4096).0,
             queue_thread: Mutex::new(None),
             timeline_enabled: true,
+            #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+            egl_presentation: false,
             synchronization2_enabled: true,
             dynamic_rendering_enabled: true,
             host_query_reset_enabled: false,
@@ -6362,6 +6424,8 @@ mod owned_descriptor_tests {
                 queue_sender: mpsc::sync_channel(4096).0,
                 queue_thread: Mutex::new(None),
                 timeline_enabled: false,
+                #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+                egl_presentation: false,
                 synchronization2_enabled: false,
                 dynamic_rendering_enabled: false,
                 host_query_reset_enabled: false,

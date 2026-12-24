@@ -26,6 +26,8 @@ struct PhysicalObject {
 
 struct InstanceRecord {
     api_version: u32,
+    #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+    egl_presentation: bool,
     _instance: Box<InstanceObject>,
     physical_devices: Vec<PhysicalRecord>,
 }
@@ -87,6 +89,19 @@ pub(crate) fn physical_instance(physical: vk::PhysicalDevice) -> Option<usize> {
         .physical_owners
         .get(&(physical.as_raw() as usize))
         .copied()
+}
+
+/// Whether this instance serves EGL through Mesa Zink. eglSwapBuffers must
+/// commit the wl_surface before it returns: toolkits change the buffer scale,
+/// window geometry and configure acknowledgement around that commit.
+#[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+pub(crate) fn egl_presentation(physical: vk::PhysicalDevice) -> bool {
+    let instances = instances();
+    instances
+        .physical_owners
+        .get(&(physical.as_raw() as usize))
+        .and_then(|owner| instances.instances.get(owner))
+        .is_some_and(|instance| instance.egl_presentation)
 }
 
 /// Negotiate a loader interface with dispatchable-object initialization support.
@@ -460,8 +475,14 @@ pub(crate) unsafe extern "system" fn create_instance(
             info.api_version
                 .clamp(vk::API_VERSION_1_0, vk::API_VERSION_1_2)
         });
+    #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+    let egl_presentation = info.p_application_info.as_ref().is_some_and(|info| {
+        !info.p_engine_name.is_null() && CStr::from_ptr(info.p_engine_name) == c"mesa zink"
+    });
     let record = InstanceRecord {
         api_version,
+        #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+        egl_presentation,
         _instance: instance,
         physical_devices,
     };

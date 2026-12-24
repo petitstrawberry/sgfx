@@ -13,6 +13,7 @@ pub(super) enum Request {
         Arc<Driver>,
         [Option<Arc<AtomicU8>>; 64],
         crate::wsi::Presentation,
+        Option<mpsc::SyncSender<VkResult<()>>>,
     ),
     Stop,
 }
@@ -31,7 +32,7 @@ pub(super) fn start() -> VkResult<(mpsc::SyncSender<Request>, std::thread::JoinH
                         target_os = "scarlet",
                         all(target_os = "linux", feature = "scarlet-wsi")
                     ))]
-                    Request::Present(driver, waits, presentation) => {
+                    Request::Present(driver, waits, presentation, committed) => {
                         let result = (|| {
                             let wait = crate::frame_profile::Span::new(
                                 "wait",
@@ -60,6 +61,9 @@ pub(super) fn start() -> VkResult<(mpsc::SyncSender<Request>, std::thread::JoinH
                             }
                         }
                         driver.pending.finish();
+                        if let Some(committed) = committed {
+                            let _ = committed.send(result);
+                        }
                     }
                 }
             }

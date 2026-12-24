@@ -347,7 +347,7 @@ fn descriptors_reject_duplicate_bindings_empty_visibility_and_invalid_storage_fo
 }
 
 #[test]
-fn owned_viewports_validate_values_attachment_bounds_and_pass_scope() {
+fn owned_viewports_validate_values_and_pass_scope_beyond_attachment_bounds() {
     assert_eq!(
         Viewport::new(0.0, 0.0, 0.0, 8.0, 0.0, 1.0),
         Err(Error::InvalidValue)
@@ -403,16 +403,21 @@ fn owned_viewports_validate_values_attachment_bounds_and_pass_scope() {
     ])
     .validate(&table)
     .unwrap();
-    let outside = Viewport::new(2.0, 0.0, 7.0, 8.0, 0.0, 1.0).unwrap();
-    assert_eq!(
+    // Clipping belongs to the attachment and scissor, not to the viewport.
+    for outside in [
+        Viewport::new(2.0, 0.0, 7.0, 8.0, 0.0, 1.0).unwrap(),
+        Viewport::new(-3.0, -4.0, 16.0, 32.0, 0.0, 1.0).unwrap(),
+        Viewport::new(-64.0, 0.0, 8.0, 8.0, 0.0, 1.0).unwrap(),
+    ] {
+        assert!(!outside.is_within(Extent2D::new(8, 8).unwrap()));
         OwnedCommandBuffer::new(vec![
-            begin,
+            begin.clone(),
             OwnedCommand::SetViewport(outside),
-            OwnedCommand::EndRenderPass
+            OwnedCommand::EndRenderPass,
         ])
-        .validate(&table),
-        Err(Error::OutOfBounds)
-    );
+        .validate(&table)
+        .unwrap();
+    }
     assert_eq!(
         OwnedCommandBuffer::new(vec![OwnedCommand::SetViewport(valid)]).validate(&table),
         Err(Error::InvalidDescriptor)

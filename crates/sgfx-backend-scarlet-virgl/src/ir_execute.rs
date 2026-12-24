@@ -2952,16 +2952,6 @@ impl<'plan> ExecutionPlan<'plan> {
                 }
                 Command::SetViewport(value) => {
                     let pass = active_pass_mut(&mut active)?;
-                    let extent = table.texture(pass.attachment)?.extent();
-                    if !value.is_within(extent) {
-                        #[cfg(feature = "std")]
-                        if std::env::var_os("SGFX_VULKAN_TRACE").is_some() {
-                            eprintln!(
-                                "[SGFX VirGL] viewport out of bounds: viewport={value:?} extent={extent:?}"
-                            );
-                        }
-                        return Err(ir::Error::OutOfBounds.into());
-                    }
                     pass.viewport = Some(*value);
                 }
                 Command::DrawInstanced {

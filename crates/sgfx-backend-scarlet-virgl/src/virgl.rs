@@ -3846,10 +3846,7 @@ fn validate_ir_draw(
     vertices_len: usize,
 ) -> HandleResult<()> {
     if let Some([x, y, width, height, min_depth, max_depth]) = draw.viewport
-        && (crate::ir::Viewport::new(x, y, width, height, min_depth, max_depth).is_err()
-            || x + width > target_width as f32
-            || y.min(y + height) < 0.0
-            || y.max(y + height) > target_height as f32)
+        && crate::ir::Viewport::new(x, y, width, height, min_depth, max_depth).is_err()
     {
         return Err(HandleError::InvalidParameter);
     }

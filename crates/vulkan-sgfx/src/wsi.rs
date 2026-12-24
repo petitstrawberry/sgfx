@@ -732,6 +732,20 @@ pub(crate) unsafe extern "system" fn acquire_next_image(
     vk::Result::SUCCESS
 }
 
+/// Presentation regions only hint at what changed; every present damages the
+/// whole image, which is always correct. Mesa Kopper chains them for
+/// eglSwapBuffersWithDamage without checking for VK_KHR_incremental_present.
+unsafe fn present_chain_supported(mut next: *const std::ffi::c_void) -> bool {
+    while !next.is_null() {
+        let node = unsafe { &*next.cast::<vk::BaseInStructure<'_>>() };
+        if node.s_type != vk::StructureType::PRESENT_REGIONS_KHR {
+            return false;
+        }
+        next = node.p_next.cast();
+    }
+    true
+}
+
 pub(crate) unsafe extern "system" fn queue_present(
     queue: vk::Queue,
     info: *const vk::PresentInfoKHR<'_>,
@@ -742,7 +756,7 @@ pub(crate) unsafe extern "system" fn queue_present(
     }
     let info = unsafe { &*info };
     if info.s_type != vk::StructureType::PRESENT_INFO_KHR
-        || !info.p_next.is_null()
+        || !unsafe { present_chain_supported(info.p_next) }
         || info.swapchain_count == 0
         || info.swapchain_count > MAX_SWAPCHAIN_IMAGES
         || info.wait_semaphore_count > 64
@@ -931,6 +945,32 @@ pub(crate) struct Presentation {
     count: usize,
     images: [(vk::SwapchainKHR, u32); MAX_SWAPCHAIN_IMAGES as usize],
 }
+/// Wait until every window can take another FIFO frame.
+#[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+pub(crate) fn wait_until_presentable(packet: &Presentation) -> Result<(), vk::Result> {
+    let packet = *packet;
+    loop {
+        let ready = with_queue(packet.queue, move |runtime| {
+            for &(handle, _) in &packet.images[..packet.count] {
+                let swapchain = runtime
+                    .resources
+                    .swapchains
+                    .get_mut(&handle)
+                    .ok_or(vk::Result::ERROR_OUT_OF_DATE_KHR)?;
+                swapchain.window.dispatch()?;
+                if !swapchain.window.frame_ready() {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        if ready {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 #[cfg(any(
     target_os = "scarlet",
     all(target_os = "linux", feature = "scarlet-wsi")

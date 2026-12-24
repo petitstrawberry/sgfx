@@ -4,6 +4,9 @@
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// Finite viewport with positive width, signed height and normalized depth range.
+///
+/// The rectangle may start before or extend past the attachment. Rendering is
+/// still limited to the attachment and the scissor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
     x: f32,
@@ -15,7 +18,7 @@ pub struct Viewport {
 }
 
 impl Viewport {
-    /// Construct a viewport; pass encoders additionally check attachment bounds.
+    /// Construct a viewport. Its origin may be negative.
     pub fn new(
         x: f32,
         y: f32,
@@ -27,10 +30,9 @@ impl Viewport {
         if ![x, y, width, height, min_depth, max_depth]
             .iter()
             .all(|v| v.is_finite())
-            || x < 0.0
-            || y < 0.0
             || width <= 0.0
-            || !((y + height).is_finite())
+            || !(x + width).is_finite()
+            || !(y + height).is_finite()
             || !(0.0..=1.0).contains(&min_depth)
             || !(0.0..=1.0).contains(&max_depth)
         {
@@ -58,8 +60,11 @@ impl Viewport {
     }
 
     /// Check both endpoints, including the inverted or zero-height Y interval.
+    ///
+    /// Backends whose native API requires contained viewports use this check.
     pub fn is_within(self, extent: Extent2D) -> bool {
-        self.x + self.width <= extent.width() as f32
+        self.x >= 0.0
+            && self.x + self.width <= extent.width() as f32
             && self.y.min(self.y + self.height) >= 0.0
             && self.y.max(self.y + self.height) <= extent.height() as f32
     }

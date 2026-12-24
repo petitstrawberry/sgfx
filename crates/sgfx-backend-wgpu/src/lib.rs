@@ -153,6 +153,8 @@ pub enum UnsupportedFeature {
     PartialBlit,
     /// Signed or zero-height viewports require a different WGPU lowering.
     SignedViewport,
+    /// WGPU requires the viewport to stay inside the render attachment.
+    ViewportOutsideAttachment,
     /// Dispatch dimensions exceed the device workgroup-count limit.
     DispatchLimits,
 }
@@ -1145,10 +1147,21 @@ pub struct Queue {
 
 fn validate_indexed_topologies(commands: &CommandBuffer<'_, '_>) -> Result<()> {
     let mut pipeline = None;
+    let mut extent = None;
     for command in commands.commands() {
+        if let Command::BeginRenderPass(desc) = command {
+            extent = Some(commands.resources().texture(desc.target())?.extent());
+        }
         match command {
             Command::SetViewport(viewport) if viewport.components()[3] <= 0.0 => {
                 return Err(Error::Unsupported(UnsupportedFeature::SignedViewport));
+            }
+            Command::SetViewport(viewport)
+                if extent.is_some_and(|extent| !viewport.is_within(extent)) =>
+            {
+                return Err(Error::Unsupported(
+                    UnsupportedFeature::ViewportOutsideAttachment,
+                ));
             }
             Command::BeginRenderPass(_) | Command::EndRenderPass | Command::SetPipeline(_) => {
                 pipeline = None

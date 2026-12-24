@@ -1240,6 +1240,7 @@ fn supported_descriptor_type(ty: vk::DescriptorType) -> bool {
             | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
             | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
             | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+            | vk::DescriptorType::UNIFORM_TEXEL_BUFFER
     )
 }
 pub(crate) fn stages(flags: vk::ShaderStageFlags) -> Result<ir::ShaderStages, vk::Result> {

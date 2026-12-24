@@ -1217,12 +1217,8 @@ impl<'encoder, 'r, 'data> RenderPassEncoder<'encoder, 'r, 'data> {
         Ok(())
     }
 
-    /// Set a viewport wholly within the color attachment.
+    /// Set the viewport, which may extend past the color attachment.
     pub fn set_viewport(&mut self, viewport: Viewport) -> Result<()> {
-        let target = self.encoder.resources.texture(self.target)?.extent();
-        if !viewport.is_within(target) {
-            return Err(Error::OutOfBounds);
-        }
         if self.viewport.is_some_and(|current| {
             current.components().map(f32::to_bits) == viewport.components().map(f32::to_bits)
         }) {
