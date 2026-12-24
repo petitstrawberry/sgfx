@@ -166,8 +166,10 @@ enumeration!(VertexStepMode {Vertex=0,Instance=1});
 enumeration!(PrimitiveTopology {TriangleList=0,TriangleStrip=1,TriangleFan=2,LineList=3,LineStrip=4,PointList=5});
 enumeration!(IndexFormat {Uint16=0,Uint32=1});
 enumeration!(TextureSampleMode {Rgba=0,RgbIgnoreAlpha=1,AlphaMask=2});
-enumeration!(BlendFactor {Zero=0,One=1,SourceAlpha=2,OneMinusSourceAlpha=3,DestinationAlpha=4,OneMinusDestinationAlpha=5,SourceColor=6,OneMinusSourceColor=7,DestinationColor=8,OneMinusDestinationColor=9});
+enumeration!(BlendFactor {Zero=0,One=1,SourceAlpha=2,OneMinusSourceAlpha=3,DestinationAlpha=4,OneMinusDestinationAlpha=5,SourceColor=6,OneMinusSourceColor=7,DestinationColor=8,OneMinusDestinationColor=9,Constant=10,OneMinusConstant=11,ConstantAlpha=12,OneMinusConstantAlpha=13,SourceAlphaSaturated=14});
 enumeration!(BlendOp {Add=0,Subtract=1,ReverseSubtract=2,Min=3,Max=4});
+enumeration!(PolygonMode {Fill=0,Line=1,Point=2});
+enumeration!(LogicOp {Clear=0,And=1,AndReverse=2,Copy=3,AndInverted=4,NoOp=5,Xor=6,Or=7,Nor=8,Equivalent=9,Invert=10,OrReverse=11,CopyInverted=12,OrInverted=13,Nand=14,Set=15});
 enumeration!(CullMode {None=0,Front=1,Back=2});
 enumeration!(FrontFace {Clockwise=0,CounterClockwise=1});
 enumeration!(StorageTextureAccess {WriteOnly=0});
@@ -388,8 +390,23 @@ impl Codec for SamplerDesc {
         self.compare().put(w);
         // Samplers occupy length-delimited rows. Preserve the exact historical
         // encoding for isotropic samplers; old readers reject an extended row.
-        if self.anisotropy() > 1 {
+        let extended =
+            self.lod_bias() != 0.0 || self.border_color() != [0; 4] || !self.seamless_cube();
+        if self.anisotropy() > 1 || extended {
             self.anisotropy().put(w);
+        }
+        if self.lod_bias() != 0.0 {
+            w.push(LOD_BIAS);
+            self.lod_bias().put(w);
+        }
+        if self.border_color() != [0; 4] {
+            w.push(BORDER_COLOR);
+            for component in self.border_color() {
+                component.put(w);
+            }
+        }
+        if !self.seamless_cube() {
+            w.push(CUBE_FACE_EDGES);
         }
     }
     fn get(r: &mut Reader<'_>, t: &ResourceTable) -> Result<Self> {
@@ -397,10 +414,20 @@ impl Codec for SamplerDesc {
             .with_mip_filter(r.value(t)?, r.value(t)?, r.value(t)?)?
             .with_compare(r.value(t)?);
         if r.words.is_empty() {
-            Ok(sampler)
-        } else {
-            sampler.with_anisotropy(r.value(t)?)
+            return Ok(sampler);
         }
+        let mut sampler = sampler.with_anisotropy(r.value(t)?)?;
+        while !r.words.is_empty() {
+            sampler = match r.word()? {
+                LOD_BIAS => sampler.with_lod_bias(r.value(t)?)?,
+                BORDER_COLOR => {
+                    sampler.with_border_color([r.value(t)?, r.value(t)?, r.value(t)?, r.value(t)?])
+                }
+                CUBE_FACE_EDGES => sampler.with_seamless_cube(false),
+                _ => return Err(Error::InvalidValue),
+            };
+        }
+        Ok(sampler)
     }
 }
 impl Codec for VertexBufferLayout {
@@ -436,10 +463,9 @@ impl Codec for RenderPipelineDesc {
             Some(depth) => d.with_depth_state(depth)?,
             None => d,
         };
-        if !r.words.is_empty() {
-            let raster = get_bias(d.raster(), r, t)?;
-            d = d.with_raster_state(raster);
-        }
+        let raster = d.raster();
+        d = d.with_raster_state(get_bias(raster, r, t)?);
+        r.end()?;
         Ok(d)
     }
 }
@@ -759,6 +785,21 @@ impl Codec for ProgrammableRenderPipelineDesc {
                 .put(w);
         }
         put_bias(self.raster(), w);
+        // Each state is a tagged tail, written only when it is not the default.
+        if self.raster().depth_clamp() {
+            w.push(DEPTH_CLAMP);
+        }
+        if self.raster().polygon_mode() != PolygonMode::Fill {
+            w.push(POLYGON_MODE);
+            self.raster().polygon_mode().put(w);
+        }
+        if self.primitive_restart() {
+            w.push(RESTART);
+        }
+        if let Some(op) = self.logic_op() {
+            w.push(LOGIC_OP);
+            op.put(w);
+        }
     }
     fn get(r: &mut Reader<'_>, t: &ResourceTable) -> Result<Self> {
         let mut d = Self::new(
@@ -810,11 +851,28 @@ impl Codec for ProgrammableRenderPipelineDesc {
                 .collect::<Result<Vec<_>>>()?;
             d = d.with_vertex_buffers(layouts)?;
         }
-        if !r.words.is_empty() {
-            let raster = get_bias(d.raster(), r, t)?;
-            d = d.with_raster_state(raster);
+        let raster = d.raster();
+        d = d.with_raster_state(get_bias(raster, r, t)?);
+        while let Some(tag) = r.words.first().copied() {
+            r.word()?;
+            d = match tag {
+                DEPTH_CLAMP => {
+                    let raster = d.raster().with_depth_clamp(true);
+                    d.with_raster_state(raster)
+                }
+                POLYGON_MODE => {
+                    let mode = r.value(t)?;
+                    let raster = d.raster().with_polygon_mode(mode);
+                    d.with_raster_state(raster)
+                }
+                RESTART => d.with_primitive_restart(true),
+                LOGIC_OP => {
+                    let op = r.value(t)?;
+                    d.with_logic_op(Some(op))
+                }
+                _ => return Err(Error::InvalidDescriptor),
+            };
         }
-        r.end()?;
         Ok(d)
     }
 }
@@ -1024,6 +1082,11 @@ mod color_blend_tests {
             (BlendFactor::OneMinusSourceColor, 7),
             (BlendFactor::DestinationColor, 8),
             (BlendFactor::OneMinusDestinationColor, 9),
+            (BlendFactor::Constant, 10),
+            (BlendFactor::OneMinusConstant, 11),
+            (BlendFactor::ConstantAlpha, 12),
+            (BlendFactor::OneMinusConstantAlpha, 13),
+            (BlendFactor::SourceAlphaSaturated, 14),
         ] {
             let mut words = Vec::new();
             factor.put(&mut words);
@@ -1040,7 +1103,7 @@ mod color_blend_tests {
             reader.end().unwrap();
         }
         assert_eq!(
-            BlendFactor::get(&mut Reader { words: &[10] }, &table),
+            BlendFactor::get(&mut Reader { words: &[15] }, &table),
             Err(Error::InvalidValue),
         );
     }
@@ -1106,10 +1169,22 @@ mod line_topology_tests {
     }
 }
 
+// CLMP, POLY, RSTR, LOGC
+const DEPTH_CLAMP: u64 = 0x434c_4d50;
+// LODB, BORD, EDGE: tagged tails of a sampler row.
+const LOD_BIAS: u64 = 0x4c4f_4442;
+const BORDER_COLOR: u64 = 0x424f_5244;
+const CUBE_FACE_EDGES: u64 = 0x4544_4745;
+const POLYGON_MODE: u64 = 0x504f_4c59;
+const RESTART: u64 = 0x5253_5452;
+const LOGIC_OP: u64 = 0x4c4f_4743;
+
+const BIAS: u64 = 0x4249_4153;
+
 fn put_bias(raster: RasterState, words: &mut Vec<u64>) {
     let bias = raster.depth_bias();
     if bias != [0.0; 2] {
-        words.push(0x4249_4153);
+        words.push(BIAS);
         bias[0].put(words);
         bias[1].put(words);
     }
@@ -1119,8 +1194,142 @@ fn get_bias(
     reader: &mut Reader<'_>,
     table: &ResourceTable,
 ) -> Result<RasterState> {
-    if reader.word()? != 0x4249_4153 {
-        return Err(Error::InvalidDescriptor);
+    if reader.words.first() != Some(&BIAS) {
+        return Ok(raster);
     }
+    reader.word()?;
     raster.with_depth_bias(reader.value(table)?, reader.value(table)?)
+}
+
+#[cfg(test)]
+mod tagged_state_tests {
+    use super::*;
+
+    fn pipeline(table: &ResourceTable) -> ProgrammableRenderPipelineDesc {
+        let shader = table.define_shader_module(ShaderModuleDesc::wgsl("@vertex fn vs()->@builtin(position) vec4<f32>{return vec4<f32>(0.0);} @fragment fn fs()->@location(0) vec4<f32>{return vec4<f32>(1.0);}".into()).unwrap()).unwrap();
+        ProgrammableRenderPipelineDesc::new(
+            ShaderEntryPoint::new(shader, ShaderStage::Vertex, "vs".into()).unwrap(),
+            ShaderEntryPoint::new(shader, ShaderStage::Fragment, "fs".into()).unwrap(),
+            PipelineLayoutDesc::new(Vec::new()).unwrap(),
+            TextureFormat::Rgba8Unorm,
+            None,
+            PrimitiveTopology::TriangleStrip,
+            BlendState::REPLACE,
+            RasterState::new(CullMode::None, FrontFace::CounterClockwise),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn draw_states_append_tagged_tails_and_round_trip() {
+        let table = ResourceTable::new();
+        let plain = pipeline(&table);
+        let mut original = Vec::new();
+        plain.put(&mut original);
+        let raster = plain.raster();
+        let cases = [
+            (plain.clone(), Vec::new()),
+            (
+                plain
+                    .clone()
+                    .with_raster_state(raster.with_depth_clamp(true)),
+                alloc::vec![DEPTH_CLAMP],
+            ),
+            (
+                plain
+                    .clone()
+                    .with_raster_state(raster.with_polygon_mode(PolygonMode::Line)),
+                alloc::vec![POLYGON_MODE, 1],
+            ),
+            (
+                plain.clone().with_primitive_restart(true),
+                alloc::vec![RESTART],
+            ),
+            (
+                plain.clone().with_logic_op(Some(LogicOp::Clear)),
+                alloc::vec![LOGIC_OP, 0],
+            ),
+            (
+                plain
+                    .clone()
+                    .with_raster_state(
+                        raster
+                            .with_depth_clamp(true)
+                            .with_polygon_mode(PolygonMode::Point),
+                    )
+                    .with_primitive_restart(true)
+                    .with_logic_op(Some(LogicOp::Xor)),
+                alloc::vec![DEPTH_CLAMP, POLYGON_MODE, 2, RESTART, LOGIC_OP, 6],
+            ),
+        ];
+        for (desc, tail) in cases {
+            let mut words = Vec::new();
+            desc.put(&mut words);
+            assert_eq!(&words[..original.len()], original);
+            assert_eq!(&words[original.len()..], tail);
+            let mut reader = Reader { words: &words };
+            let decoded = ProgrammableRenderPipelineDesc::get(&mut reader, &table).unwrap();
+            reader.end().unwrap();
+            assert_eq!(decoded.raster(), desc.raster());
+            assert_eq!(decoded.primitive_restart(), desc.primitive_restart());
+            assert_eq!(decoded.logic_op(), desc.logic_op());
+        }
+        for tail in [
+            &[0x4e4f_4e45][..],
+            &[POLYGON_MODE, 3],
+            &[LOGIC_OP, 16],
+            &[LOGIC_OP],
+        ] {
+            let mut words = original.clone();
+            words.extend(tail);
+            assert!(
+                ProgrammableRenderPipelineDesc::get(&mut Reader { words: &words }, &table).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn sampler_bias_border_and_cube_edges_append_tagged_tails() {
+        let table = ResourceTable::new();
+        let plain = SamplerDesc::new(
+            FilterMode::Linear,
+            FilterMode::Linear,
+            AddressMode::ClampToBorder,
+            AddressMode::ClampToBorder,
+        );
+        let mut original = Vec::new();
+        plain.put(&mut original);
+        let border = [1.0f32.to_bits(), 0, 0.5f32.to_bits(), 7];
+        for (desc, tail) in [
+            (plain, 0),
+            (plain.with_lod_bias(-0.0).unwrap(), 0),
+            // The anisotropy word, then each tag with its payload.
+            (plain.with_lod_bias(-1.5).unwrap(), 1 + 2),
+            (plain.with_border_color(border), 1 + 5),
+            (plain.with_seamless_cube(false), 1 + 1),
+            (
+                plain
+                    .with_anisotropy(4)
+                    .unwrap()
+                    .with_lod_bias(2.0)
+                    .unwrap()
+                    .with_border_color(border)
+                    .with_seamless_cube(false),
+                1 + 2 + 5 + 1,
+            ),
+        ] {
+            let mut words = Vec::new();
+            desc.put(&mut words);
+            assert_eq!(&words[..original.len()], original);
+            assert_eq!(words.len(), original.len() + tail);
+            let mut reader = Reader { words: &words };
+            assert_eq!(SamplerDesc::get(&mut reader, &table), Ok(desc));
+            reader.end().unwrap();
+        }
+        assert!(plain.with_lod_bias(f32::NAN).is_err());
+        assert!(plain.with_lod_bias(f32::INFINITY).is_err());
+        let mut unknown = original.clone();
+        unknown.extend([1, 0x4e4f_4e45]);
+        assert!(SamplerDesc::get(&mut Reader { words: &unknown }, &table).is_err());
+    }
 }

@@ -14,6 +14,8 @@ pub struct IndexBoundsKey {
     pub start: usize,
     pub end: usize,
     pub format: IndexFormat,
+    /// The largest index value is a restart marker, not a vertex.
+    pub restart: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -113,13 +115,21 @@ impl IndexBoundsCache {
 pub fn raw_index_bounds(
     bytes: &[u8],
     format: IndexFormat,
+    restart: bool,
 ) -> Result<Option<(u32, u32)>, ir::Error> {
+    let marker = restart.then_some(match format {
+        IndexFormat::Uint16 => u32::from(u16::MAX),
+        IndexFormat::Uint32 => u32::MAX,
+    });
     let mut bounds = None;
     for index in bytes.chunks_exact(format.byte_size() as usize) {
         let index = match format {
             IndexFormat::Uint16 => u32::from(u16::from_le_bytes(index.try_into().unwrap())),
             IndexFormat::Uint32 => u32::from_le_bytes(index.try_into().unwrap()),
         };
+        if marker == Some(index) {
+            continue;
+        }
         bounds = Some(
             bounds.map_or((index, index), |(minimum, maximum): (u32, u32)| {
                 (minimum.min(index), maximum.max(index))
@@ -237,6 +247,7 @@ mod tests {
             start: 0,
             end: INDEX_BLOCK_WORDS * 4,
             format: IndexFormat::Uint32,
+            restart: false,
         };
         let mut cache = IndexBoundsCache::default();
         for _ in 0..100 {
@@ -331,7 +342,8 @@ mod tests {
                             }
                         }
                     }
-                    let actual = maximum_with_base(raw_index_bounds(&bytes, format).unwrap(), base);
+                    let actual =
+                        maximum_with_base(raw_index_bounds(&bytes, format, false).unwrap(), base);
                     match expected {
                         Ok(value) => assert_eq!(actual.unwrap(), value),
                         Err(()) => assert!(matches!(actual, Err(ir::Error::OutOfBounds))),
@@ -359,6 +371,7 @@ mod tests {
             start: 0,
             end: 4,
             format: IndexFormat::Uint16,
+            restart: false,
         };
         let mut cache = IndexBoundsCache::default();
         cache.insert(key, Some((1, 9)));
@@ -421,7 +434,7 @@ mod tests {
                 let bytes = self.bytes.get(range).ok_or(ir::Error::OutOfBounds)?;
                 self.reads += 1;
                 self.words += bytes.len() / 4;
-                raw_index_bounds(bytes, IndexFormat::Uint32)
+                raw_index_bounds(bytes, IndexFormat::Uint32, false)
             }
             fn block(&mut self, hit: bool) {
                 self.hits += usize::from(hit);
@@ -445,6 +458,7 @@ mod tests {
             start: 0,
             end: 0,
             format: IndexFormat::Uint32,
+            restart: false,
         };
         for count in [1025, 1033, 2049, 2057, 1027] {
             assert_eq!(

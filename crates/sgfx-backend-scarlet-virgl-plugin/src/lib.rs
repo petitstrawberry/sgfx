@@ -197,6 +197,17 @@ unsafe extern "C" fn open(path: Span<u8>, out: *mut Object, caps: *mut u64) -> i
                     | abi::PUSH_CONSTANTS_128
                     | abi::PUSH_CONSTANTS_1024
                     | abi::COLOR_ATTACHMENTS_8
+                    | abi::EXTENDED_DRAW_STATE
+            } else {
+                0
+            }
+            | if c.supports_depth_clamp() {
+                abi::DEPTH_CLAMP
+            } else {
+                0
+            }
+            | if c.supports_logic_op() {
+                abi::LOGIC_OPS
             } else {
                 0
             }

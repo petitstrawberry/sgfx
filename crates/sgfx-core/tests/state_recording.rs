@@ -318,3 +318,29 @@ fn programmable_and_fixed_pipeline_switches_keep_their_order() {
         Command::SetProgrammablePipeline(_)
     ));
 }
+
+#[test]
+fn blend_constants_are_recorded_once_per_value_and_must_be_finite() {
+    let scene = Scene::new();
+    let mut encoder = CommandEncoder::new(&scene.table);
+    let mut pass = encoder.begin_render_pass(scene.desc()).unwrap();
+    assert_eq!(
+        pass.set_blend_constant([0., f32::NAN, 0., 0.]),
+        Err(Error::InvalidValue)
+    );
+    // Out-of-range values are legal: floating-point targets keep them.
+    for color in [[0.25, 2., -1., 1.], [0.25, 2., -1., 1.], [0.; 4]] {
+        pass.set_blend_constant(color).unwrap();
+    }
+    pass.end().unwrap();
+    let commands = encoder.finish().unwrap();
+    let recorded: Vec<_> = commands
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::SetBlendConstant(color) => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded, [[0.25, 2., -1., 1.], [0.; 4]]);
+}

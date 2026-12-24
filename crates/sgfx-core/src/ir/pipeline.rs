@@ -224,22 +224,22 @@ impl VertexBufferLayout {
     ///
     /// # Arguments
     ///
-    /// * `stride` - Non-zero bytes between consecutive vertices.
+    /// * `stride` - Bytes between consecutive records. Zero repeats one record.
     /// * `attributes` - Owned attributes contained in every vertex.
     ///
     /// # Returns
     /// The layout, or [`Error::InvalidDescriptor`] for empty or over-limit
-    /// attributes, duplicate locations, overflowing offsets, or attributes
-    /// beyond `stride`.
+    /// attributes, duplicate locations, or overflowing offsets. An attribute may
+    /// extend past `stride`, so consecutive records can overlap.
     pub fn new(stride: u32, attributes: Vec<VertexAttribute>) -> Result<Self> {
-        if stride == 0 || attributes.is_empty() || attributes.len() > MAX_VERTEX_ATTRIBUTES {
+        if attributes.is_empty() || attributes.len() > MAX_VERTEX_ATTRIBUTES {
             return Err(Error::InvalidDescriptor);
         }
         for (index, attribute) in attributes.iter().enumerate() {
             if attribute
                 .offset
                 .checked_add(attribute.format.byte_size())
-                .is_none_or(|end| end > stride)
+                .is_none()
                 || attributes[..index]
                     .iter()
                     .any(|other| other.location == attribute.location)
@@ -285,9 +285,15 @@ impl VertexBufferLayout {
     /// Return the interleaved byte stride.
     ///
     /// # Returns
-    /// The non-zero stride.
+    /// The stride, which is zero when every record is the first one.
     pub const fn stride(&self) -> u32 {
         self.stride
+    }
+    /// Return whether every attribute lies inside one record.
+    pub fn attributes_within_stride(&self) -> bool {
+        self.attributes
+            .iter()
+            .all(|attribute| attribute.offset + attribute.format.byte_size() <= self.stride)
     }
     /// Return the owned-layout attributes.
     ///
@@ -324,6 +330,19 @@ impl PrimitiveTopology {
             Self::LineStrip => count >= 2,
             Self::PointList => count != 0,
         }
+    }
+
+    /// Drop the vertices of an incomplete trailing primitive.
+    ///
+    /// # Returns
+    /// The largest drawable count not above `count`, or zero.
+    pub const fn whole_primitives(self, count: u32) -> u32 {
+        let count = match self {
+            Self::TriangleList => count - count % 3,
+            Self::LineList => count - count % 2,
+            _ => count,
+        };
+        if self.accepts_count(count) { count } else { 0 }
     }
 }
 
@@ -435,6 +454,68 @@ pub enum BlendFactor {
     DestinationColor,
     /// One minus destination color per channel (including alpha).
     OneMinusDestinationColor,
+    /// Pass blend constant per channel, using its alpha for the alpha component.
+    Constant,
+    /// One minus the pass blend constant per channel (including alpha).
+    OneMinusConstant,
+    /// Alpha of the pass blend constant for every channel.
+    ConstantAlpha,
+    /// One minus the alpha of the pass blend constant for every channel.
+    OneMinusConstantAlpha,
+    /// Minimum of source alpha and one minus destination alpha for color, and
+    /// one for the alpha component.
+    SourceAlphaSaturated,
+}
+
+impl BlendFactor {
+    /// Return whether this factor reads the pass blend constant.
+    pub const fn uses_constant(self) -> bool {
+        matches!(
+            self,
+            Self::Constant
+                | Self::OneMinusConstant
+                | Self::ConstantAlpha
+                | Self::OneMinusConstantAlpha
+        )
+    }
+}
+
+/// Bitwise operation applied to normalized integer color outputs, in place of
+/// blending. `s` is the source and `d` the destination value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicOp {
+    /// All bits zero.
+    Clear,
+    /// `s & d`.
+    And,
+    /// `s & !d`.
+    AndReverse,
+    /// `s`.
+    Copy,
+    /// `!s & d`.
+    AndInverted,
+    /// `d`.
+    NoOp,
+    /// `s ^ d`.
+    Xor,
+    /// `s | d`.
+    Or,
+    /// `!(s | d)`.
+    Nor,
+    /// `!(s ^ d)`.
+    Equivalent,
+    /// `!d`.
+    Invert,
+    /// `s | !d`.
+    OrReverse,
+    /// `!s`.
+    CopyInverted,
+    /// `!s | d`.
+    OrInverted,
+    /// `!(s & d)`.
+    Nand,
+    /// All bits one.
+    Set,
 }
 
 /// Arithmetic operation for a blend component.
@@ -563,6 +644,13 @@ impl BlendState {
     pub const fn alpha(self) -> BlendComponent {
         self.alpha
     }
+    /// Return whether any factor reads the pass blend constant.
+    pub const fn uses_constant(self) -> bool {
+        self.color.source_factor.uses_constant()
+            || self.color.destination_factor.uses_constant()
+            || self.alpha.source_factor.uses_constant()
+            || self.alpha.destination_factor.uses_constant()
+    }
 }
 
 /// Triangle faces discarded by rasterization.
@@ -585,12 +673,25 @@ pub enum FrontFace {
     CounterClockwise,
 }
 
+/// How a triangle covers pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolygonMode {
+    /// Cover the interior.
+    Fill,
+    /// Draw only the edges, as one-pixel lines.
+    Line,
+    /// Draw only the vertices, as points.
+    Point,
+}
+
 /// Rasterization state for one render pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RasterState {
     bias_bits: [u32; 2],
     cull_mode: CullMode,
     front_face: FrontFace,
+    depth_clamp: bool,
+    polygon_mode: PolygonMode,
 }
 
 impl RasterState {
@@ -608,7 +709,28 @@ impl RasterState {
             cull_mode,
             front_face,
             bias_bits: [0; 2],
+            depth_clamp: false,
+            polygon_mode: PolygonMode::Fill,
         }
+    }
+    /// Clamp fragment depth to the viewport range instead of clipping
+    /// primitives at the near and far planes.
+    pub const fn with_depth_clamp(mut self, depth_clamp: bool) -> Self {
+        self.depth_clamp = depth_clamp;
+        self
+    }
+    /// Select how triangles cover pixels.
+    pub const fn with_polygon_mode(mut self, polygon_mode: PolygonMode) -> Self {
+        self.polygon_mode = polygon_mode;
+        self
+    }
+    /// Return how triangles cover pixels.
+    pub const fn polygon_mode(self) -> PolygonMode {
+        self.polygon_mode
+    }
+    /// Return whether depth is clamped instead of clipped.
+    pub const fn depth_clamp(self) -> bool {
+        self.depth_clamp
     }
     /// Set finite constant and slope depth bias, with no clamp.
     pub fn with_depth_bias(mut self, constant: f32, slope: f32) -> Result<Self> {
@@ -690,6 +812,11 @@ impl RenderPipelineDesc {
     ) -> Result<Self> {
         if target_format == TextureFormat::Depth32Float
             || vertex_buffer.step_mode() != VertexStepMode::Vertex
+            || vertex_buffer.stride() == 0
+            || !vertex_buffer.attributes_within_stride()
+            || blend.uses_constant()
+            || raster.depth_clamp()
+            || raster.polygon_mode() != PolygonMode::Fill
         {
             return Err(Error::InvalidDescriptor);
         }
@@ -811,15 +938,12 @@ impl RenderPipelineDesc {
     pub const fn blend(&self) -> BlendState {
         self.blend
     }
-    /// Return rasterization state.
-    ///
-    /// # Returns
-    /// The configured raster state.
     /// Replace the immutable face, winding and depth-bias state.
     pub fn with_raster_state(mut self, raster: RasterState) -> Self {
         self.raster = raster;
         self
     }
+    /// Return rasterization state.
     pub const fn raster(&self) -> RasterState {
         self.raster
     }
@@ -830,5 +954,27 @@ impl RenderPipelineDesc {
     /// The configured depth state, or `None` when depth testing is disabled.
     pub const fn depth_state(&self) -> Option<DepthState> {
         self.depth
+    }
+}
+
+#[cfg(test)]
+mod whole_primitive_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_trailing_primitives_are_dropped() {
+        for (topology, counts) in [
+            (PrimitiveTopology::TriangleList, [0, 0, 0, 3, 3, 3, 6]),
+            (PrimitiveTopology::TriangleStrip, [0, 0, 0, 3, 4, 5, 6]),
+            (PrimitiveTopology::TriangleFan, [0, 0, 0, 3, 4, 5, 6]),
+            (PrimitiveTopology::LineList, [0, 0, 2, 2, 4, 4, 6]),
+            (PrimitiveTopology::LineStrip, [0, 0, 2, 3, 4, 5, 6]),
+        ] {
+            for (count, expected) in counts.into_iter().enumerate() {
+                let whole = topology.whole_primitives(count as u32);
+                assert_eq!(whole, expected, "{topology:?} {count}");
+                assert!(whole == 0 || topology.accepts_count(whole));
+            }
+        }
     }
 }

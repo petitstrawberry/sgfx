@@ -130,6 +130,9 @@ pub struct Capabilities {
     immediate_buffer_readback: bool,
     global_resource_barriers: bool,
     implicit_resource_barriers: bool,
+    depth_clamp: bool,
+    logic_ops: bool,
+    extended_draw_state: bool,
     limits: Limits,
 }
 
@@ -151,6 +154,20 @@ impl Capabilities {
     /// Whether native floating-point RGBA render targets and transfers are available.
     pub const fn supports_float_color(&self) -> bool {
         self.float_color
+    }
+    /// Whether fragment depth can be clamped instead of clipped.
+    pub const fn supports_depth_clamp(&self) -> bool {
+        self.depth_clamp
+    }
+    /// Whether logic operations and unfilled polygons are available.
+    pub const fn supports_logic_ops(&self) -> bool {
+        self.logic_ops
+    }
+    /// Whether every constant blend factor, primitive restart, overlapping or
+    /// repeated vertex records, unaligned buffer copies, and sampler bias, border
+    /// color and cube edge selection are available.
+    pub const fn supports_extended_draw_state(&self) -> bool {
+        self.extended_draw_state
     }
     pub const fn supports_depth_transfers(&self) -> bool {
         self.depth_transfers
@@ -1472,6 +1489,9 @@ fn discover_wgpu_adapters() -> Vec<Adapter> {
                     immediate_buffer_readback: false,
                     global_resource_barriers: true,
                     implicit_resource_barriers: sgfx_backend_wgpu::IMPLICIT_RESOURCE_BARRIERS,
+                    depth_clamp: false,
+                    logic_ops: false,
+                    extended_draw_state: false,
                     limits: runtime,
                 },
                 backend: AdapterBackend::Wgpu(WgpuAdapter {
@@ -1722,6 +1742,9 @@ struct DynamicFeatures {
     immediate_buffer_readback: bool,
     global_resource_barriers: bool,
     implicit_resource_barriers: bool,
+    depth_clamp: bool,
+    logic_ops: bool,
+    extended_draw_state: bool,
 }
 
 #[cfg(sgfx_dynamic)]
@@ -1754,6 +1777,9 @@ impl From<crate::dynamic::Capabilities> for DynamicFeatures {
             immediate_buffer_readback: capabilities.supports_immediate_buffer_readback(),
             global_resource_barriers: capabilities.supports_global_resource_barriers(),
             implicit_resource_barriers: capabilities.supports_implicit_resource_barriers(),
+            depth_clamp: capabilities.supports_depth_clamp(),
+            logic_ops: capabilities.supports_logic_ops(),
+            extended_draw_state: capabilities.supports_extended_draw_state(),
         }
     }
 }
@@ -1792,6 +1818,9 @@ fn dynamic_capabilities(features: DynamicFeatures) -> Capabilities {
         immediate_buffer_readback: features.immediate_buffer_readback,
         global_resource_barriers: features.global_resource_barriers,
         implicit_resource_barriers: features.implicit_resource_barriers,
+        depth_clamp: programmable && features.depth_clamp,
+        logic_ops: programmable && features.logic_ops,
+        extended_draw_state: programmable && features.extended_draw_state,
         limits: Limits {
             max_push_constants_size: match (
                 programmable && features.push_constants_128,

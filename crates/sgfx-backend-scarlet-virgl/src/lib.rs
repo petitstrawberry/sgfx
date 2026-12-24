@@ -79,6 +79,8 @@ pub struct Capabilities {
     anisotropy_16: bool,
     depth_transfers: bool,
     float_color: bool,
+    depth_clamp: bool,
+    logic_op: bool,
 }
 
 impl Capabilities {
@@ -92,8 +94,19 @@ impl Capabilities {
             && info.device_state == GPU_DEVICE_STATE_READY
             && matches_backend_id(info.backend_id_bytes())
             && info.execution_support & GPU_EXECUTION_SUPPORT_QUEUE != 0;
+        // The first word of the host's v1 feature bits. Kernels that do not
+        // forward it leave every feature derived from it disabled.
+        let host = info
+            .backend_info_bytes()
+            .get(20..24)
+            .filter(|_| rendering)
+            .map_or(0, |bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
         Self {
             rendering,
+            depth_clamp: host & (1 << 16) != 0,
+            // Conditional rendering is a desktop GL feature, as are logic
+            // operations and polygon modes, which have no bit of their own.
+            logic_op: host & (1 << 4) != 0,
             float_color: rendering
                 && info
                     .backend_info_bytes()
@@ -131,6 +144,14 @@ impl Capabilities {
     /// Whether both native floating-point RGBA render-target formats are available.
     pub const fn supports_float_color(&self) -> bool {
         self.float_color
+    }
+    /// Whether fragment depth can be clamped instead of clipped.
+    pub const fn supports_depth_clamp(&self) -> bool {
+        self.depth_clamp
+    }
+    /// Whether the host applies logic operations and line or point polygons.
+    pub const fn supports_logic_op(&self) -> bool {
+        self.logic_op
     }
     pub const fn supports_depth_transfers(&self) -> bool {
         self.depth_transfers

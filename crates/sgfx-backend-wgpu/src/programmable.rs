@@ -386,6 +386,38 @@ impl Resources {
         {
             return Err(Error::Unsupported(UnsupportedFeature::VertexDivisor));
         }
+        if desc.logic_op().is_some()
+            || desc.raster().depth_clamp()
+            || desc.raster().polygon_mode() != ir::PolygonMode::Fill
+            || desc.primitive_restart()
+        {
+            return Err(Error::Unsupported(UnsupportedFeature::RasterOperation));
+        }
+        // The constant's alpha is what the plain factor already reads for the
+        // alpha component, so only the color component is out of reach.
+        if desc.color_targets().any(|target| {
+            let color = target.blend().color();
+            [color.source_factor(), color.destination_factor()]
+                .iter()
+                .any(|factor| {
+                    matches!(
+                        factor,
+                        ir::BlendFactor::ConstantAlpha | ir::BlendFactor::OneMinusConstantAlpha
+                    )
+                })
+        }) {
+            return Err(Error::Unsupported(UnsupportedFeature::ConstantAlphaBlend));
+        }
+        if desc.vertex_buffers().iter().any(|layout| {
+            !layout.stride().is_multiple_of(4)
+                || layout.stride() != 0 && !layout.attributes_within_stride()
+                || layout
+                    .attributes()
+                    .iter()
+                    .any(|a| !a.offset().is_multiple_of(4))
+        }) {
+            return Err(Error::Unsupported(UnsupportedFeature::VertexStride));
+        }
         let attributes = desc
             .vertex_buffers()
             .iter()

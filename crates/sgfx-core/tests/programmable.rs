@@ -790,7 +790,7 @@ fn storage_texture_write_requires_barrier_before_using_it_as_attachment() {
 }
 
 #[test]
-fn buffer_copy_rejects_foreign_alias_misaligned_and_overflow_ranges() {
+fn buffer_copy_rejects_foreign_alias_and_overflow_ranges() {
     let table = ResourceTable::new();
     #[cfg(feature = "backend-abi")]
     table.enable_abi_commands();
@@ -810,10 +810,6 @@ fn buffer_copy_rejects_foreign_alias_misaligned_and_overflow_ranges() {
         Err(Error::ResourceAccessConflict)
     );
     assert_eq!(
-        encoder.copy_buffer_to_buffer(source, 1, destination, 0, 4),
-        Err(Error::InvalidValue)
-    );
-    assert_eq!(
         encoder.copy_buffer_to_buffer(source, 512, destination, 0, 4),
         Err(Error::OutOfBounds)
     );
@@ -824,7 +820,11 @@ fn buffer_copy_rejects_foreign_alias_misaligned_and_overflow_ranges() {
     encoder
         .copy_buffer_to_buffer(source, 0, destination, 0, 16)
         .unwrap();
-    assert_eq!(encoder.finish().unwrap().command_count(), 1);
+    // Copies are byte-granular; a backend that needs alignment refuses them.
+    encoder
+        .copy_buffer_to_buffer(source, 1, destination, 32, 3)
+        .unwrap();
+    assert_eq!(encoder.finish().unwrap().command_count(), 2);
 }
 
 #[test]

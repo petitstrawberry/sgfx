@@ -315,6 +315,8 @@ pub enum OwnedCommand {
     SetDrawIndex(u32),
     /// Set or reset the render scissor.
     SetScissor(Option<PixelRect>),
+    /// Set the RGBA value read by the constant blend factors.
+    SetBlendConstant([f32; 4]),
     /// Set the viewport for subsequent draws.
     SetViewport(Viewport),
     /// Update owned push-constant bytes for the selected programmable pipeline.
@@ -622,6 +624,9 @@ impl OwnedCommandBuffer {
                             OwnedCommand::SetUniforms(uniforms) => pass.set_uniforms(*uniforms)?,
                             OwnedCommand::SetScissor(scissor) => pass.set_scissor(*scissor)?,
                             OwnedCommand::SetViewport(viewport) => pass.set_viewport(*viewport)?,
+                            OwnedCommand::SetBlendConstant(color) => {
+                                pass.set_blend_constant(*color)?
+                            }
                             OwnedCommand::SetPushConstants {
                                 stages,
                                 offset,

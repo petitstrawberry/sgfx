@@ -149,12 +149,21 @@ pub enum UnsupportedFeature {
     SamplerLod,
     /// This device did not enable native transparent-black clamp-to-border.
     SamplerBorderColor,
+    /// WebGPU samplers have no level-of-detail bias and always filter across
+    /// cube face edges.
+    SamplerFiltering,
     /// Partial source or destination mip blits need a regional sampling pass.
     PartialBlit,
     /// Signed or zero-height viewports require a different WGPU lowering.
     SignedViewport,
     /// WGPU requires the viewport to stay inside the render attachment.
     ViewportOutsideAttachment,
+    /// Logic operations, depth clamping, unfilled polygons and primitive restart are not lowered.
+    RasterOperation,
+    /// WGPU has no blend factor that reads only the constant's alpha.
+    ConstantAlphaBlend,
+    /// WGPU needs four-byte strides that contain every attribute.
+    VertexStride,
     /// Dispatch dimensions exceed the device workgroup-count limit.
     DispatchLimits,
 }
@@ -1053,6 +1062,18 @@ impl Resources {
         {
             return Err(Error::Unsupported(UnsupportedFeature::SamplerBorderColor));
         }
+        let border_color = match descriptor.border_color().map(f32::from_bits) {
+            [0.0, 0.0, 0.0, 0.0] => raw::SamplerBorderColor::TransparentBlack,
+            [0.0, 0.0, 0.0, 1.0] => raw::SamplerBorderColor::OpaqueBlack,
+            [1.0, 1.0, 1.0, 1.0] => raw::SamplerBorderColor::OpaqueWhite,
+            _ if border => {
+                return Err(Error::Unsupported(UnsupportedFeature::SamplerBorderColor));
+            }
+            _ => raw::SamplerBorderColor::TransparentBlack,
+        };
+        if descriptor.lod_bias() != 0.0 || !descriptor.seamless_cube() {
+            return Err(Error::Unsupported(UnsupportedFeature::SamplerFiltering));
+        }
         let sampler = Arc::new(self.context.device.raw_device().create_sampler(
             &raw::SamplerDescriptor {
                 label: Some("sgfx wgpu sampler"),
@@ -1068,7 +1089,7 @@ impl Resources {
                 lod_max_clamp: descriptor.max_lod().clamp(0.0, 32.0),
                 compare: descriptor.compare().map(compare_function),
                 anisotropy_clamp: u16::from(descriptor.anisotropy()),
-                border_color: border.then_some(raw::SamplerBorderColor::TransparentBlack),
+                border_color: border.then_some(border_color),
             },
         ));
         self.samplers.push((id, Arc::clone(&sampler)));
@@ -1162,6 +1183,12 @@ fn validate_indexed_topologies(commands: &CommandBuffer<'_, '_>) -> Result<()> {
                 return Err(Error::Unsupported(
                     UnsupportedFeature::ViewportOutsideAttachment,
                 ));
+            }
+            Command::SetVertexBuffer { offset, .. }
+            | Command::SetVertexBufferSlot { offset, .. }
+                if !offset.is_multiple_of(4) =>
+            {
+                return Err(Error::Unsupported(UnsupportedFeature::VertexStride));
             }
             Command::BeginRenderPass(_) | Command::EndRenderPass | Command::SetPipeline(_) => {
                 pipeline = None
@@ -1754,6 +1781,14 @@ impl Queue {
                         rectangle.width(),
                         rectangle.height(),
                     );
+                }
+                Command::SetBlendConstant([r, g, b, a]) => {
+                    render_pass.set_blend_constant(raw::Color {
+                        r: f64::from(*r),
+                        g: f64::from(*g),
+                        b: f64::from(*b),
+                        a: f64::from(*a),
+                    });
                 }
                 Command::SetViewport(viewport) => {
                     let [x, y, width, height, min_depth, max_depth] = viewport.components();
@@ -2887,6 +2922,12 @@ fn blend_factor(factor: BlendFactor) -> raw::BlendFactor {
         BlendFactor::OneMinusSourceColor => raw::BlendFactor::OneMinusSrc,
         BlendFactor::DestinationColor => raw::BlendFactor::Dst,
         BlendFactor::OneMinusDestinationColor => raw::BlendFactor::OneMinusDst,
+        // Pipelines with the alpha-only factors are refused before lowering.
+        BlendFactor::Constant | BlendFactor::ConstantAlpha => raw::BlendFactor::Constant,
+        BlendFactor::OneMinusConstant | BlendFactor::OneMinusConstantAlpha => {
+            raw::BlendFactor::OneMinusConstant
+        }
+        BlendFactor::SourceAlphaSaturated => raw::BlendFactor::SrcAlphaSaturated,
     }
 }
 

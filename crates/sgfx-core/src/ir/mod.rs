@@ -18,9 +18,9 @@ pub use command::{
 };
 pub use pipeline::{
     BlendComponent, BlendFactor, BlendOp, BlendState, CompareFunction, CullMode, DepthState,
-    DrawUniforms, FragmentProgram, FrontFace, IndexFormat, MAX_VERTEX_ATTRIBUTES,
-    MAX_VERTEX_BUFFERS, PrimitiveTopology, RasterState, RenderPipelineDesc, TextureSampleMode,
-    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    DrawUniforms, FragmentProgram, FrontFace, IndexFormat, LogicOp, MAX_VERTEX_ATTRIBUTES,
+    MAX_VERTEX_BUFFERS, PolygonMode, PrimitiveTopology, RasterState, RenderPipelineDesc,
+    TextureSampleMode, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 pub use resource::{
     AddressMode, BufferDesc, BufferId, BufferRef, BufferUsage, FilterMode,

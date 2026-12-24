@@ -541,6 +541,8 @@ pub struct ProgrammableRenderPipelineDesc {
     depth: Option<DepthState>,
     color_write_mask: super::ColorWriteMask,
     additional_targets: Vec<super::ColorTargetState>,
+    logic_op: Option<super::LogicOp>,
+    primitive_restart: bool,
 }
 impl ProgrammableRenderPipelineDesc {
     /// Construct a programmable graphics pipeline. `None` enables vertex-index-generated geometry.
@@ -573,7 +575,40 @@ impl ProgrammableRenderPipelineDesc {
             depth: None,
             color_write_mask: super::ColorWriteMask::ALL,
             additional_targets: Vec::new(),
+            logic_op: None,
+            primitive_restart: false,
         })
+    }
+    /// Replace both shader stages and keep every other state.
+    pub fn with_shaders(
+        mut self,
+        vertex: ShaderEntryPoint,
+        fragment: ShaderEntryPoint,
+    ) -> Result<Self> {
+        if vertex.stage != ShaderStage::Vertex || fragment.stage != ShaderStage::Fragment {
+            return Err(Error::InvalidDescriptor);
+        }
+        self.vertex = vertex;
+        self.fragment = fragment;
+        Ok(self)
+    }
+    /// Apply a bitwise operation to every color output instead of blending.
+    pub const fn with_logic_op(mut self, logic_op: Option<super::LogicOp>) -> Self {
+        self.logic_op = logic_op;
+        self
+    }
+    /// Return the bitwise color operation that replaces blending.
+    pub const fn logic_op(&self) -> Option<super::LogicOp> {
+        self.logic_op
+    }
+    /// Let the largest index value end the current primitive in indexed draws.
+    pub const fn with_primitive_restart(mut self, primitive_restart: bool) -> Self {
+        self.primitive_restart = primitive_restart;
+        self
+    }
+    /// Return whether the largest index value restarts primitive assembly.
+    pub const fn primitive_restart(&self) -> bool {
+        self.primitive_restart
     }
     /// Replace fragment output formats and per-output blend/write state.
     pub fn with_color_targets(mut self, targets: Vec<super::ColorTargetState>) -> Result<Self> {
