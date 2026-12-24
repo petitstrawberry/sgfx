@@ -87,6 +87,10 @@ unsafe extern "system" fn properties(
                 1
             };
         }
+        if base.s_type == vk::StructureType::PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT {
+            (*node.cast::<vk::PhysicalDeviceCustomBorderColorPropertiesEXT<'_>>())
+                .max_custom_border_color_samplers = sgfx::ir::MAX_SAMPLERS as u32;
+        }
         if base.s_type == vk::StructureType::PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR {
             (*node.cast::<vk::PhysicalDevicePushDescriptorPropertiesKHR<'_>>())
                 .max_push_descriptors = (sgfx::ir::MAX_BINDINGS_PER_GROUP / 2) as u32;
@@ -155,6 +159,27 @@ unsafe extern "system" fn features(
                         crate::instance::physical_adapter(physical)
                             .is_some_and(|a| a.supports_timestamps() || a.query_support() != 0),
                     );
+                }
+                let (depth_clip, draw_state) =
+                    crate::instance::physical_adapter(physical).map_or((0, 0), |a| {
+                        let c = a.capabilities();
+                        (
+                            u32::from(c.supports_depth_clamp()),
+                            u32::from(c.supports_extended_draw_state()),
+                        )
+                    });
+                if tag == vk::StructureType::PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT {
+                    (*node.cast::<vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'_>>())
+                        .depth_clip_enable = depth_clip;
+                }
+                if tag == vk::StructureType::PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT {
+                    let f = &mut *node.cast::<vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'_>>();
+                    f.custom_border_colors = draw_state;
+                    f.custom_border_color_without_format = f.custom_border_colors;
+                }
+                if tag == vk::StructureType::PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT {
+                    (*node.cast::<vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'_>>())
+                        .non_seamless_cube_map = draw_state;
                 }
                 if tag == vk::StructureType::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES {
                     (*node.cast::<vk::PhysicalDeviceDynamicRenderingFeatures<'_>>())

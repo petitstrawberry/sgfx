@@ -683,6 +683,18 @@ fn device_extensions() -> &'static [(&'static CStr, u32)] {
                 vk::EXT_HOST_QUERY_RESET_NAME,
                 vk::EXT_HOST_QUERY_RESET_SPEC_VERSION,
             ),
+            (
+                vk::EXT_DEPTH_CLIP_ENABLE_NAME,
+                vk::EXT_DEPTH_CLIP_ENABLE_SPEC_VERSION,
+            ),
+            (
+                vk::EXT_CUSTOM_BORDER_COLOR_NAME,
+                vk::EXT_CUSTOM_BORDER_COLOR_SPEC_VERSION,
+            ),
+            (
+                vk::EXT_NON_SEAMLESS_CUBE_MAP_NAME,
+                vk::EXT_NON_SEAMLESS_CUBE_MAP_SPEC_VERSION,
+            ),
         ]
     }
     #[cfg(target_os = "scarlet")]
@@ -760,6 +772,18 @@ fn device_extensions() -> &'static [(&'static CStr, u32)] {
             (
                 vk::EXT_HOST_QUERY_RESET_NAME,
                 vk::EXT_HOST_QUERY_RESET_SPEC_VERSION,
+            ),
+            (
+                vk::EXT_DEPTH_CLIP_ENABLE_NAME,
+                vk::EXT_DEPTH_CLIP_ENABLE_SPEC_VERSION,
+            ),
+            (
+                vk::EXT_CUSTOM_BORDER_COLOR_NAME,
+                vk::EXT_CUSTOM_BORDER_COLOR_SPEC_VERSION,
+            ),
+            (
+                vk::EXT_NON_SEAMLESS_CUBE_MAP_NAME,
+                vk::EXT_NON_SEAMLESS_CUBE_MAP_SPEC_VERSION,
             ),
         ]
     }
@@ -911,6 +935,9 @@ pub(crate) unsafe extern "system" fn get_physical_device_features(
         if let Some(adapter) = physical_adapter(physical) {
             let capabilities = adapter.capabilities();
             features.sampler_anisotropy = u32::from(capabilities.supports_anisotropy_16());
+            features.depth_clamp = u32::from(capabilities.supports_depth_clamp());
+            features.logic_op = u32::from(capabilities.supports_logic_ops());
+            features.fill_mode_non_solid = features.logic_op;
             features.occlusion_query_precise = u32::from(adapter.query_support() & 2 != 0);
             features.pipeline_statistics_query = u32::from(adapter.query_support() & 4 != 0);
             features.multi_draw_indirect = u32::from(capabilities.supports_programmable_graphics());
@@ -986,6 +1013,11 @@ pub(crate) unsafe extern "system" fn get_physical_device_properties(
                 1.0
             },
             max_draw_indirect_count: 4096,
+            max_sampler_lod_bias: if capabilities.supports_extended_draw_state() {
+                16.0
+            } else {
+                0.0
+            },
             timestamp_period: if adapter.supports_timestamps() {
                 1.0
             } else {
@@ -1415,6 +1447,8 @@ pub(crate) unsafe extern "system" fn get_physical_device_image_format_properties
         supported_usage = vk::ImageUsageFlags::empty();
     }
     if !capabilities.supports_srgb_color_attachments()
+        && !flags
+            .contains(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
         && matches!(
             format,
             vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB

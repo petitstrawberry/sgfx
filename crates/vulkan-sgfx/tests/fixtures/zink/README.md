@@ -8,6 +8,10 @@ ICD runtime dependency. No proprietary game assets are included.
 (`guest_tests/linux_zink/egl.c`). They exercise PointSize, sparse descriptors,
 combined samplers, interpolation, and component-packed inputs.
 
+`gradient.frag.spv` is the linear gradient shader of the X server's glamor (Xorg
+21.1, MIT), as virglrenderer passes it to Zink for a Debian 13 guest. It declares
+undefined values inside its function.
+
 `openttd*` originate in the OpenTTD 15.3 palette/sprite GLSL programs, translated
 by Zink. Their corresponding source is included as `openttd-source.h`, copied
 without modification from OpenTTD 15.3 `src/table/opengl_shader.h` at official

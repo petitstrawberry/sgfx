@@ -254,12 +254,22 @@ pub(super) fn retain_current_pass(rec: &mut ResolvedRecording) -> VkResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum AttachmentClear {
+    Color(ir::Color),
+    Depth(f32),
+}
+
 /// Clear attachment rectangles in rasterization order through genuine GPU
 /// load-op clears. Vulkan bindings survive these internal pass boundaries.
+///
+/// `private` creates the color attachment of the given size that a depth clear
+/// needs and nothing reads.
 pub(super) fn clear_attachments(
     rec: &mut ResolvedRecording,
     attachments: &[vk::ClearAttachment],
     rects: &[vk::ClearRect],
+    private: impl FnOnce(u32, u32) -> VkResult<ir::TextureId>,
 ) -> VkResult<()> {
     let active = rec.active_render_pass.as_ref().ok_or(INVALID)?;
     if attachments.is_empty() || rects.is_empty() {
@@ -293,6 +303,16 @@ pub(super) fn clear_attachments(
     let clears = attachments
         .iter()
         .map(|attachment| {
+            if attachment.aspect_mask == vk::ImageAspectFlags::DEPTH {
+                let depth = unsafe { attachment.clear_value.depth_stencil.depth };
+                if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
+                    return Err(INVALID);
+                }
+                // Clearing an attachment the subpass does not have does nothing.
+                return Ok(subpass
+                    .depth
+                    .map(|index| (active.images[index].1, AttachmentClear::Depth(depth))));
+            }
             if attachment.aspect_mask != vk::ImageAspectFlags::COLOR {
                 return Err(UNSUPPORTED);
             }
@@ -303,9 +323,16 @@ pub(super) fn clear_attachments(
             let color = unsafe { attachment.clear_value.color.float32 };
             let color = ir::Color::rgba(color[0], color[1], color[2], color[3])
                 .map_err(crate::resources::failure)?;
-            Ok((active.images[index].1, color))
+            Ok(Some((
+                active.images[index].1,
+                AttachmentClear::Color(color),
+            )))
         })
+        .filter_map(Result::transpose)
         .collect::<VkResult<Vec<_>>>()?;
+    if clears.is_empty() {
+        return Ok(());
+    }
     if clears
         .len()
         .checked_mul(areas.len())
@@ -317,18 +344,41 @@ pub(super) fn clear_attachments(
     // Retain intermediate color/depth contents, even when the Vulkan final
     // store is DONT_CARE. Vulkan permits preserving those otherwise undefined
     // contents; SGFX needs LOAD/STORE to resume an empty pass correctly.
+    // A depth clear still needs a color attachment. Create it before touching the
+    // recorded pass, which must stay whole if this fails.
+    let private = if clears
+        .iter()
+        .any(|(_, clear)| matches!(clear, AttachmentClear::Depth(_)))
+    {
+        let (width, height) = rec.render.ok_or(INVALID)?;
+        Some(private(width, height)?)
+    } else {
+        None
+    };
     retain_current_pass(rec)?;
     rec.ops.push(ir::OwnedCommand::EndRenderPass);
-    for &(target, color) in &clears {
+    for &(target, clear) in &clears {
         for &area in &areas {
-            rec.ops
-                .push(ir::OwnedCommand::BeginRenderPass(ir::OwnedRenderPassDesc {
+            rec.ops.push(ir::OwnedCommand::BeginRenderPass(match clear {
+                AttachmentClear::Color(color) => ir::OwnedRenderPassDesc {
                     target,
                     area,
                     load: ir::LoadOp::Clear(color),
                     store: ir::StoreOp::Store,
                     depth: None,
-                }));
+                },
+                AttachmentClear::Depth(depth) => ir::OwnedRenderPassDesc {
+                    target: private.ok_or(INVALID)?,
+                    area,
+                    load: ir::LoadOp::DontCare,
+                    store: ir::StoreOp::DontCare,
+                    depth: Some(ir::OwnedDepthAttachment {
+                        target,
+                        load: ir::DepthLoadOp::Clear(depth),
+                        store: ir::StoreOp::Store,
+                    }),
+                },
+            }));
             rec.ops.push(ir::OwnedCommand::EndRenderPass);
         }
     }
@@ -636,6 +686,54 @@ pub(super) fn validate_bindings(
     Ok(())
 }
 
+/// Whether the draw would read an image that its own pass is writing.
+///
+/// The result of such a draw is undefined, so the caller leaves it out. OpenGL
+/// applications do it by mistake, and that must not cost the whole device.
+pub(super) fn samples_attachment(
+    resources: &crate::resources::Resources,
+    rec: &ResolvedRecording,
+    sets: &[(u32, vk::DescriptorSet)],
+    layout: &ir::PipelineLayoutDesc,
+) -> VkResult<bool> {
+    let Some(active) = rec.active_render_pass.as_ref() else {
+        return Ok(false);
+    };
+    let subpass = &active.pass.subpasses[active.subpass];
+    let written: Vec<_> = subpass
+        .colors
+        .iter()
+        .chain(subpass.depth.iter().filter(|_| !subpass.read_only_depth))
+        .map(|&index| active.images[index].1)
+        .collect();
+    for (group, handle) in sets {
+        let set = resources.descriptor_sets.get(handle).ok_or(INVALID)?;
+        let entries = layout
+            .bind_groups()
+            .get(*group as usize)
+            .ok_or(INVALID)?
+            .entries();
+        for (&binding, resource) in &set.bindings {
+            let crate::resources::DescriptorBinding::Image { view, .. } = resource else {
+                continue;
+            };
+            let binding = set.source_to_ir(binding);
+            if !entries.iter().any(|entry| Some(entry.binding()) == binding) {
+                continue;
+            }
+            // A stale view is reported where the binding itself is resolved.
+            let image = resources
+                .views
+                .get(view)
+                .and_then(|view| resources.images.get(&view.image));
+            if image.is_some_and(|image| written.contains(&image.id)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Split a pass without losing attachment contents or implicit binding state.
 pub(super) fn suspend(rec: &mut ResolvedRecording) -> VkResult<ActiveRenderPass> {
     retain_current_pass(rec)?;
@@ -725,7 +823,13 @@ mod tests {
     #[test]
     fn attachment_clear_splits_gpu_pass_preserves_store_and_resumes_load() {
         let mut rec = clear_fixture();
-        clear_attachments(&mut rec, &[color_clear()], &[clear_rect(rect(8, 10, 3, 4))]).unwrap();
+        clear_attachments(
+            &mut rec,
+            &[color_clear()],
+            &[clear_rect(rect(8, 10, 3, 4))],
+            |_, _| Err(UNSUPPORTED),
+        )
+        .unwrap();
         let passes = rec
             .ops
             .iter()
@@ -763,7 +867,8 @@ mod tests {
                 clear_attachments(
                     &mut rec,
                     &[color_clear()],
-                    &[clear_rect(rect(8, 10, 1, 1)), clear_rect(bad)]
+                    &[clear_rect(rect(8, 10, 1, 1)), clear_rect(bad)],
+                    |_, _| Err(UNSUPPORTED)
                 ),
                 Err(INVALID)
             );
@@ -777,33 +882,39 @@ mod tests {
             let mut rec = clear_fixture();
             let before = rec.ops.len();
             assert_eq!(
-                clear_attachments(&mut rec, &[color_clear()], &[invalid]),
+                clear_attachments(&mut rec, &[color_clear()], &[invalid], |_, _| Err(
+                    UNSUPPORTED
+                )),
                 Err(UNSUPPORTED)
             );
             assert_eq!(rec.ops.len(), before);
         }
         let mut rec = clear_fixture();
         let before = rec.ops.len();
-        assert_eq!(
-            clear_attachments(
-                &mut rec,
-                &[color_clear().aspect_mask(vk::ImageAspectFlags::DEPTH)],
-                &[clear_rect(rect(8, 10, 1, 1))]
-            ),
-            Err(UNSUPPORTED)
-        );
+        // Clearing depth in a pass without a depth attachment does nothing.
+        clear_attachments(
+            &mut rec,
+            &[color_clear().aspect_mask(vk::ImageAspectFlags::DEPTH)],
+            &[clear_rect(rect(8, 10, 1, 1))],
+            |_, _| Err(UNSUPPORTED),
+        )
+        .unwrap();
         assert_eq!(rec.ops.len(), before);
         assert_eq!(
             clear_attachments(
                 &mut rec,
                 &[color_clear().color_attachment(1)],
-                &[clear_rect(rect(8, 10, 1, 1))]
+                &[clear_rect(rect(8, 10, 1, 1))],
+                |_, _| Err(UNSUPPORTED)
             ),
             Err(INVALID)
         );
         assert_eq!(rec.ops.len(), before);
-        clear_attachments(&mut rec, &[color_clear()], &[]).unwrap();
-        clear_attachments(&mut rec, &[], &[clear_rect(rect(8, 10, 1, 1))]).unwrap();
+        clear_attachments(&mut rec, &[color_clear()], &[], |_, _| Err(UNSUPPORTED)).unwrap();
+        clear_attachments(&mut rec, &[], &[clear_rect(rect(8, 10, 1, 1))], |_, _| {
+            Err(UNSUPPORTED)
+        })
+        .unwrap();
         assert_eq!(rec.ops.len(), before);
     }
 

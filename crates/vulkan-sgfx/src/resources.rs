@@ -436,6 +436,9 @@ pub(crate) struct Resources {
     pub set_layout_types: HashMap<vk::DescriptorSetLayout, BTreeMap<u32, vk::DescriptorType>>,
     pub set_layout_stages: HashMap<vk::DescriptorSetLayout, BTreeMap<u32, vk::ShaderStageFlags>>,
     pub samplers: HashMap<vk::Sampler, ir::SamplerId>,
+    /// Portable samplers live as long as the table, so equal descriptors share
+    /// one.
+    pub sampler_ids: Vec<(ir::SamplerDesc, ir::SamplerId)>,
     pub pipeline_layouts: HashMap<vk::PipelineLayout, ir::PipelineLayoutDesc>,
     pub pipeline_binding_maps: HashMap<vk::PipelineLayout, Vec<DescriptorBindingMap>>,
     pub pipeline_binding_stages:
@@ -448,7 +451,8 @@ pub(crate) struct Resources {
     bind_group_clock: u64,
     pub pipeline_caches: HashMap<vk::PipelineCache, Vec<u8>>,
     pub pipelines: HashMap<vk::Pipeline, Pipeline>,
-    graphics_swizzles: HashMap<(vk::Pipeline, ShaderViews), ir::ProgrammableRenderPipelineId>,
+    graphics_swizzles:
+        HashMap<(vk::Pipeline, (ShaderViews, [u32; 2])), ir::ProgrammableRenderPipelineId>,
     compute_swizzles: HashMap<(vk::Pipeline, ShaderViews), ir::ComputePipelineId>,
     pub graphics_extents: HashMap<vk::Pipeline, vk::Extent2D>,
     pub graphics_state: HashMap<vk::Pipeline, crate::images::GraphicsDynamicState>,
@@ -499,6 +503,7 @@ impl Resources {
         table: &ir::ResourceTable,
         handle: vk::Pipeline,
         sets: &BTreeMap<u32, vk::DescriptorSet>,
+        depth_bias: Option<[f32; 2]>,
     ) -> Result<ir::ProgrammableRenderPipelineId, vk::Result> {
         let invalid = vk::Result::ERROR_INITIALIZATION_FAILED;
         let Some(Pipeline::Graphics(id)) = self.pipelines.get(&handle).copied() else {
@@ -512,9 +517,19 @@ impl Resources {
             )
             .map_err(failure)?;
         let maps = self.texture_swizzles(desc.layout(), sets)?;
-        if maps.is_empty() {
+        // A bias set while recording selects a variant too: it is part of the
+        // portable pipeline, and few distinct values are ever used.
+        let raster = match depth_bias {
+            Some([constant, slope]) => desc
+                .raster()
+                .with_depth_bias(constant, slope)
+                .map_err(failure)?,
+            None => desc.raster(),
+        };
+        if maps.is_empty() && raster == desc.raster() {
             return Ok(id);
         }
+        let maps = (maps, raster.depth_bias().map(f32::to_bits));
         if let Some((_, id)) = self
             .graphics_swizzles
             .iter()
@@ -525,25 +540,12 @@ impl Resources {
         let previous_modules = self.orphaned_shader_modules.clone();
         let result = (|| {
             let mut shader =
-                |entry| swizzle_entry(table, entry, &maps, &mut self.orphaned_shader_modules);
-            let mut variant = ir::ProgrammableRenderPipelineDesc::new(
-                shader(desc.vertex())?,
-                shader(desc.fragment())?,
-                desc.layout().clone(),
-                desc.target_format(),
-                None,
-                desc.topology(),
-                desc.blend(),
-                desc.raster(),
-            )
-            .map_err(failure)?
-            .with_vertex_buffers(desc.vertex_buffers().to_vec())
-            .map_err(failure)?
-            .with_color_targets(desc.color_targets().collect())
-            .map_err(failure)?;
-            if let Some(depth) = desc.depth_state() {
-                variant = variant.with_depth_state(depth).map_err(failure)?;
-            }
+                |entry| swizzle_entry(table, entry, &maps.0, &mut self.orphaned_shader_modules);
+            let variant = (*desc)
+                .clone()
+                .with_shaders(shader(desc.vertex())?, shader(desc.fragment())?)
+                .map_err(failure)?
+                .with_raster_state(raster);
             let id = table
                 .define_programmable_render_pipeline(variant)
                 .map_err(failure)?
@@ -3240,14 +3242,12 @@ fn sampler_descriptor(
 ) -> Result<ir::SamplerDesc, vk::Result> {
     if custom_allocator
         || i.s_type != vk::StructureType::SAMPLER_CREATE_INFO
-        || !i.p_next.is_null()
-        || !i.flags.is_empty()
+        || !vk::SamplerCreateFlags::NON_SEAMLESS_CUBE_MAP_EXT.contains(i.flags)
         || !matches!(i.anisotropy_enable, vk::FALSE | vk::TRUE)
         || (i.anisotropy_enable == vk::TRUE
             && (!i.max_anisotropy.is_finite() || !(1.0..=16.0).contains(&i.max_anisotropy)))
         || i.unnormalized_coordinates != vk::FALSE
         || !matches!(i.compare_enable, vk::FALSE | vk::TRUE)
-        || i.mip_lod_bias != 0.0
         || !i.max_lod.is_finite()
         || !i.min_lod.is_finite()
         || i.max_lod < i.min_lod
@@ -3260,14 +3260,37 @@ fn sampler_descriptor(
     }
     let border = [i.address_mode_u, i.address_mode_v, i.address_mode_w]
         .contains(&vk::SamplerAddressMode::CLAMP_TO_BORDER);
-    if border
-        && !matches!(
-            i.border_color,
-            vk::BorderColor::FLOAT_TRANSPARENT_BLACK | vk::BorderColor::INT_TRANSPARENT_BLACK
-        )
-    {
-        return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+    let mut custom = None;
+    let mut node = i.p_next.cast::<vk::BaseInStructure<'_>>();
+    // SAFETY: the caller passes a valid chain of structures.
+    while let Some(base) = unsafe { node.as_ref() } {
+        if base.s_type != vk::StructureType::SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT
+            || custom.is_some()
+        {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+        // SAFETY: the type was just checked, and both members are plain words.
+        custom = Some(unsafe {
+            (*node.cast::<vk::SamplerCustomBorderColorCreateInfoEXT<'_>>())
+                .custom_border_color
+                .uint32
+        });
+        node = base.p_next;
     }
+    let one = 1.0f32.to_bits();
+    // Unused border colors are dropped so that they do not split equal samplers.
+    let border_color = match i.border_color {
+        _ if !border => [0; 4],
+        vk::BorderColor::FLOAT_TRANSPARENT_BLACK | vk::BorderColor::INT_TRANSPARENT_BLACK => [0; 4],
+        vk::BorderColor::FLOAT_OPAQUE_BLACK => [0, 0, 0, one],
+        vk::BorderColor::INT_OPAQUE_BLACK => [0, 0, 0, 1],
+        vk::BorderColor::FLOAT_OPAQUE_WHITE => [one; 4],
+        vk::BorderColor::INT_OPAQUE_WHITE => [1; 4],
+        vk::BorderColor::FLOAT_CUSTOM_EXT | vk::BorderColor::INT_CUSTOM_EXT => {
+            custom.ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?
+        }
+        _ => return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT),
+    };
     let filter = |v| match v {
         vk::Filter::NEAREST => Ok(ir::FilterMode::Nearest),
         vk::Filter::LINEAR => Ok(ir::FilterMode::Linear),
@@ -3304,6 +3327,13 @@ fn sampler_descriptor(
         1
     })
     .map_err(failure)?
+    .with_lod_bias(i.mip_lod_bias)
+    .map_err(failure)?
+    .with_border_color(border_color)
+    .with_seamless_cube(
+        !i.flags
+            .contains(vk::SamplerCreateFlags::NON_SEAMLESS_CUBE_MAP_EXT),
+    )
     .with_compare(if i.compare_enable != vk::FALSE {
         Some(crate::images::compare(i.compare_op)?)
     } else {
@@ -3327,10 +3357,22 @@ unsafe extern "system" fn create_sampler(
             .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
         let desc = sampler_descriptor(i, !allocator.is_null())?;
         let handle = crate::api::with_device(device, move |r| {
-            if desc.anisotropy() > 1 && !r.capabilities.supports_anisotropy_16() {
+            if (desc.anisotropy() > 1 && !r.capabilities.supports_anisotropy_16())
+                || ((desc.lod_bias() != 0.0
+                    || desc.border_color() != [0; 4]
+                    || !desc.seamless_cube())
+                    && !r.capabilities.supports_extended_draw_state())
+            {
                 return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
             }
-            let id = r.table.define_sampler(desc).map_err(failure)?.id();
+            let known = r.resources.sampler_ids.iter().find(|(d, _)| *d == desc);
+            let id = if let Some(&(_, id)) = known {
+                id
+            } else {
+                let id = r.table.define_sampler(desc).map_err(failure)?.id();
+                r.resources.sampler_ids.push((desc, id));
+                id
+            };
             let handle = vk::Sampler::from_raw(crate::api::next_id());
             r.resources.samplers.insert(handle, id);
             Ok(handle)
@@ -3707,25 +3749,43 @@ mod tests {
         assert!(shader.first_instance_register.is_some());
     }
     #[test]
-    fn nonzero_border_and_unimplemented_sampler_controls_are_rejected() {
+    fn unimplemented_sampler_controls_are_rejected() {
         for color in [
             vk::BorderColor::FLOAT_OPAQUE_BLACK,
             vk::BorderColor::INT_OPAQUE_BLACK,
             vk::BorderColor::FLOAT_OPAQUE_WHITE,
             vk::BorderColor::INT_OPAQUE_WHITE,
         ] {
+            let float = matches!(
+                color,
+                vk::BorderColor::FLOAT_OPAQUE_BLACK | vk::BorderColor::FLOAT_OPAQUE_WHITE
+            );
+            let one = if float { 1.0f32.to_bits() } else { 1 };
+            let white = matches!(
+                color,
+                vk::BorderColor::FLOAT_OPAQUE_WHITE | vk::BorderColor::INT_OPAQUE_WHITE
+            );
+            let channel = if white { one } else { 0 };
             assert_eq!(
-                sampler_descriptor(&decal_sampler().border_color(color), false),
-                Err(vk::Result::ERROR_FEATURE_NOT_PRESENT)
+                sampler_descriptor(&decal_sampler().border_color(color), false)
+                    .unwrap()
+                    .border_color(),
+                [channel, channel, channel, one]
             );
         }
+        assert_eq!(
+            sampler_descriptor(&decal_sampler().mip_lod_bias(0.5), false)
+                .unwrap()
+                .lod_bias(),
+            0.5
+        );
         for info in [
             decal_sampler()
                 .anisotropy_enable(true)
                 .max_anisotropy(f32::NAN),
             decal_sampler().anisotropy_enable(true).max_anisotropy(0.0),
             decal_sampler().anisotropy_enable(true).max_anisotropy(17.0),
-            decal_sampler().mip_lod_bias(0.5),
+            decal_sampler().mip_lod_bias(f32::NAN),
             decal_sampler().unnormalized_coordinates(true),
             decal_sampler().address_mode_w(vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE),
         ] {
@@ -3754,7 +3814,7 @@ mod tests {
         let result = unsafe {
             create_sampler(
                 vk::Device::null(),
-                &decal_sampler().border_color(vk::BorderColor::FLOAT_OPAQUE_WHITE),
+                &decal_sampler().unnormalized_coordinates(true),
                 ptr::null(),
                 &mut out,
             )

@@ -12,6 +12,8 @@ pub(super) struct Draw {
     indexed: bool,
     counter: Option<(vk::Buffer, u64)>,
     first_instance_enabled: bool,
+    /// Known once the draw resolves against its bound pipeline.
+    assembly: Option<Assembly>,
 }
 #[derive(Clone)]
 pub(super) struct Read {
@@ -134,7 +136,12 @@ pub(super) fn resolve(rt: &mut Runtime, rec: &mut ResolvedRecording, draw: &Draw
     }
     // Materialize and retain the same pipeline/descriptor state as direct draws.
     let active = render_passes::suspend(rec)?;
-    let read = Read::new(&rt.resources, &rec.readback_buffers, draw.clone());
+    let draw = Draw {
+        assembly: Some(assembly(&rt.table, &rt.resources, rec)?),
+        ..draw.clone()
+    };
+    let indexed = draw.indexed;
+    let read = Read::new(&rt.resources, &rec.readback_buffers, draw);
     let commands = read.commands.clone();
     rec.synchronizations.push(synchronization2::Insertion {
         position: rec.ops.len(),
@@ -143,7 +150,7 @@ pub(super) fn resolve(rt: &mut Runtime, rec: &mut ResolvedRecording, draw: &Draw
     });
     render_passes::resume(rec, active)?;
     let visible = graphics_bindings(&rt.table, &mut rt.resources, rec)?;
-    if draw.indexed {
+    if indexed {
         let (handle, offset, format) = rec.index_buffer.ok_or(INVALID)?;
         let data = rt.resources.buffers.get(&handle).ok_or(INVALID)?;
         emit_changed(
@@ -223,6 +230,9 @@ fn expand(
             {
                 return Err(INVALID);
             }
+            let vertices = d
+                .assembly
+                .map_or(vertices, |assembly| assembly.count(vertices, d.indexed));
             if vertices == 0 || instances == 0 {
                 continue;
             }
@@ -287,6 +297,7 @@ unsafe fn record_draw(
             indexed,
             counter,
             first_instance_enabled: driver.indirect_first_instance_enabled,
+            assembly: None,
         }),
     );
 }
@@ -406,6 +417,7 @@ mod tests {
             indexed: false,
             counter: None,
             first_instance_enabled: true,
+            assembly: None,
         };
         write_words(&mut resources, 48, &[3, 2, 7, 4]);
         (resources, draw)

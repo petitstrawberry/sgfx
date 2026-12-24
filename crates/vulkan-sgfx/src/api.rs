@@ -645,6 +645,23 @@ unsafe fn device_chain_supported(
                     vk::FALSE | vk::TRUE
                 ) && f.vertex_attribute_instance_rate_zero_divisor == vk::FALSE
             }
+            // What the device cannot do is refused where it is used: at sampler
+            // or pipeline creation.
+            vk::StructureType::PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT => {
+                let f = &*next.cast::<vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'_>>();
+                f.depth_clip_enable == vk::FALSE
+                    || (f.depth_clip_enable == vk::TRUE
+                        && supported_features.depth_clamp == vk::TRUE)
+            }
+            vk::StructureType::PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT => {
+                let f = &*next.cast::<vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'_>>();
+                matches!(f.custom_border_colors, vk::FALSE | vk::TRUE)
+                    && matches!(f.custom_border_color_without_format, vk::FALSE | vk::TRUE)
+            }
+            vk::StructureType::PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT => {
+                let f = &*next.cast::<vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'_>>();
+                matches!(f.non_seamless_cube_map, vk::FALSE | vk::TRUE)
+            }
             vk::StructureType::PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES => {
                 let f = &*next.cast::<vk::PhysicalDeviceHostQueryResetFeatures<'_>>();
                 matches!(f.host_query_reset, vk::FALSE | vk::TRUE)
@@ -780,6 +797,9 @@ unsafe fn device_extensions_supported(info: &vk::DeviceCreateInfo<'_>) -> bool {
                 vk::EXT_VERTEX_ATTRIBUTE_DIVISOR_NAME,
                 vk::KHR_PUSH_DESCRIPTOR_NAME,
                 vk::EXT_HOST_QUERY_RESET_NAME,
+                vk::EXT_DEPTH_CLIP_ENABLE_NAME,
+                vk::EXT_CUSTOM_BORDER_COLOR_NAME,
+                vk::EXT_NON_SEAMLESS_CUBE_MAP_NAME,
             ]
             .contains(&name)
             {
@@ -1388,6 +1408,8 @@ enum RecordedCommand {
     NextSubpass,
     EndRenderPass,
     SetViewport(vk::Viewport),
+    SetDepthBias([f32; 2]),
+    SetBlendConstants([f32; 4]),
     SetScissor(vk::Rect2D),
     BindVertexBuffer {
         slot: u32,
@@ -1492,6 +1514,8 @@ struct ResolvedRecording {
     active_render_pass: Option<render_passes::ActiveRenderPass>,
     viewport: Option<vk::Viewport>,
     scissor: Option<vk::Rect2D>,
+    depth_bias: [f32; 2],
+    blend_constant: [f32; 4],
     used_buffers: Vec<vk::Buffer>,
     referenced_buffers: Vec<vk::Buffer>,
     source_upload_ranges: buffer_uploads::Ranges,
@@ -1507,6 +1531,7 @@ struct ResolvedRecording {
 /// emitted in this pass; every draw still resolves its live Vulkan objects.
 #[derive(Clone, Default)]
 struct EmittedGraphics {
+    blend_constant: Option<[f32; 4]>,
     viewport: Option<ir::Viewport>,
     scissor: Option<ir::PixelRect>,
     pipeline: Option<ir::ProgrammableRenderPipelineId>,
@@ -1737,6 +1762,8 @@ impl ResolvedRecording {
             active_render_pass: None,
             viewport: None,
             scissor: None,
+            depth_bias: [0.0; 2],
+            blend_constant: [0.0; 4],
             used_buffers: Vec::new(),
             referenced_buffers: Vec::new(),
             source_upload_ranges: Default::default(),
@@ -1778,14 +1805,15 @@ impl RecordedCommand {
                 if rec.render.is_some() {
                     return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
                 }
-                rec.ops.extend(crate::transfer::copy_image(
+                let commands = crate::transfer::copy_image(
                     &rt.resources,
                     *source,
                     *source_layout,
                     *destination,
                     *destination_layout,
                     regions,
-                )?);
+                )?;
+                crate::transfer::record(&mut rec.ops, commands);
                 rec.used_images.extend([*source, *destination]);
             }
             Self::BlitImage {
@@ -1799,7 +1827,7 @@ impl RecordedCommand {
                 if rec.render.is_some() || !rt.capabilities.supports_image_blits() {
                     return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
                 }
-                rec.ops.extend(crate::transfer::blit(
+                let commands = crate::transfer::blit(
                     &rt.resources,
                     *source,
                     *source_layout,
@@ -1807,7 +1835,8 @@ impl RecordedCommand {
                     *destination_layout,
                     regions,
                     *filter,
-                )?);
+                )?;
+                crate::transfer::record(&mut rec.ops, commands);
                 rec.used_images.extend([*source, *destination]);
             }
             Self::PushConstants {
@@ -2020,7 +2049,9 @@ impl RecordedCommand {
             }
             Self::NextSubpass => render_passes::next(rec)?,
             Self::ClearAttachments { attachments, rects } => {
-                render_passes::clear_attachments(rec, attachments, rects)?;
+                render_passes::clear_attachments(rec, attachments, rects, |width, height| {
+                    crate::clear::discarded_color(rt, width, height)
+                })?;
             }
             Self::ClearDepthImage {
                 image,
@@ -2053,6 +2084,8 @@ impl RecordedCommand {
             }
             Self::EndRenderPass => render_passes::end(rec)?,
             Self::SetViewport(viewport) => rec.viewport = Some(*viewport),
+            Self::SetDepthBias(bias) => rec.depth_bias = *bias,
+            Self::SetBlendConstants(color) => rec.blend_constant = *color,
             Self::SetScissor(scissor) => rec.scissor = Some(*scissor),
             Self::BindVertexBuffer {
                 slot,
@@ -2067,7 +2100,6 @@ impl RecordedCommand {
                 if data.bound.is_none()
                     || !data.usage.contains(vk::BufferUsageFlags::VERTEX_BUFFER)
                     || *offset >= data.size
-                    || !offset.is_multiple_of(4)
                 {
                     return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
                 }
@@ -2112,15 +2144,16 @@ impl RecordedCommand {
                     return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
                 }
                 let visible = graphics_bindings(&rt.table, &mut rt.resources, rec)?;
-                if visible && *vertices != 0 && *instances != 0 {
+                let vertices = assembly(&rt.table, &rt.resources, rec)?.count(*vertices, false);
+                if visible && vertices != 0 && *instances != 0 {
                     rec.ops.push(if *instances == 1 && *first_instance == 0 {
                         ir::OwnedCommand::Draw {
-                            vertex_count: *vertices,
+                            vertex_count: vertices,
                             first_vertex: *first,
                         }
                     } else {
                         ir::OwnedCommand::DrawInstanced {
-                            vertex_count: *vertices,
+                            vertex_count: vertices,
                             first_vertex: *first,
                             instance_count: *instances,
                             first_instance: *first_instance,
@@ -2160,16 +2193,17 @@ impl RecordedCommand {
                         format,
                     },
                 );
-                if visible && *indices != 0 && *instances != 0 {
+                let indices = assembly(&rt.table, &rt.resources, rec)?.count(*indices, true);
+                if visible && indices != 0 && *instances != 0 {
                     rec.ops.push(if *instances == 1 && *first_instance == 0 {
                         ir::OwnedCommand::DrawIndexed {
-                            index_count: *indices,
+                            index_count: indices,
                             first_index: *first,
                             base_vertex: *base_vertex,
                         }
                     } else {
                         ir::OwnedCommand::DrawIndexedInstanced {
-                            index_count: *indices,
+                            index_count: indices,
                             first_index: *first,
                             base_vertex: *base_vertex,
                             instance_count: *instances,
@@ -2287,13 +2321,9 @@ impl RecordedCommand {
                 if rec.render.is_some() || rec.readback_buffers.contains(source) {
                     return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
                 }
-                rec.ops.extend(crate::transfer::upload(
-                    &rt.resources,
-                    *source,
-                    *image,
-                    *layout,
-                    regions,
-                )?);
+                let commands =
+                    crate::transfer::upload(&rt.resources, *source, *image, *layout, regions)?;
+                crate::transfer::record(&mut rec.ops, commands);
                 // upload() already snapshots the source into WriteTexture ops.
                 // No SGFX command reads this buffer, so staging its entire
                 // contents again in execute() is redundant.
@@ -3283,10 +3313,6 @@ unsafe extern "system" fn cmd_bind_vertex_buffers(
     }
     let buffers = std::slice::from_raw_parts(buffers, count as usize);
     let offsets = std::slice::from_raw_parts(offsets, count as usize);
-    if offsets.iter().any(|offset| !offset.is_multiple_of(4)) {
-        record_error(command, vk::Result::ERROR_INITIALIZATION_FAILED);
-        return;
-    }
     for (index, (&buffer, &offset)) in buffers.iter().zip(offsets).enumerate() {
         record(
             command,
@@ -3327,6 +3353,48 @@ unsafe extern "system" fn cmd_bind_index_buffer(
     )
 }
 
+/// How the bound pipeline turns a vertex stream into primitives.
+#[derive(Clone, Copy, Debug)]
+struct Assembly {
+    topology: ir::PrimitiveTopology,
+    restart: bool,
+}
+impl Assembly {
+    /// Vulkan ignores the vertices of an incomplete trailing primitive, while
+    /// the portable commands take whole primitives only.
+    fn count(self, count: u32, indexed: bool) -> u32 {
+        if indexed && self.restart {
+            count
+        } else {
+            self.topology.whole_primitives(count)
+        }
+    }
+}
+
+fn assembly(
+    table: &ir::ResourceTable,
+    resources: &crate::resources::Resources,
+    rec: &ResolvedRecording,
+) -> VkResult<Assembly> {
+    let Some(crate::resources::Pipeline::Graphics(id)) = rec
+        .graphics
+        .and_then(|pipeline| resources.pipelines.get(&pipeline))
+    else {
+        return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+    };
+    let desc = table
+        .programmable_render_pipeline_shared(
+            table
+                .programmable_render_pipeline_ref(*id)
+                .map_err(crate::resources::failure)?,
+        )
+        .map_err(crate::resources::failure)?;
+    Ok(Assembly {
+        topology: desc.topology(),
+        restart: desc.primitive_restart(),
+    })
+}
+
 fn graphics_bindings(
     table: &ir::ResourceTable,
     resources: &mut crate::resources::Resources,
@@ -3336,11 +3404,17 @@ fn graphics_bindings(
     let pipeline = rec
         .graphics
         .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
-    let id = resources.graphics_pipeline_for_views(table, pipeline, &rec.graphics_sets)?;
     let state = resources
         .graphics_state
         .get(&pipeline)
+        .copied()
         .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+    let id = resources.graphics_pipeline_for_views(
+        table,
+        pipeline,
+        &rec.graphics_sets,
+        state.depth_bias.then_some(rec.depth_bias),
+    )?;
     let viewport = state
         .viewport
         .or(rec.viewport)
@@ -3386,6 +3460,14 @@ fn graphics_bindings(
         &mut rec.ops,
         ir::OwnedCommand::SetViewport,
     );
+    if desc.color_targets().any(|t| t.blend().uses_constant()) {
+        emit_changed(
+            &mut rec.emitted_graphics.blend_constant,
+            state.blend_constant.unwrap_or(rec.blend_constant),
+            &mut rec.ops,
+            ir::OwnedCommand::SetBlendConstant,
+        );
+    }
     if let Some(scissor) = scissor {
         emit_changed(
             &mut rec.emitted_graphics.scissor,
@@ -3491,7 +3573,7 @@ fn graphics_bindings(
         desc.layout(),
         vk::PipelineBindPoint::GRAPHICS,
     )?;
-    Ok(visible)
+    Ok(visible && !render_passes::samples_attachment(resources, rec, &active_sets, desc.layout())?)
 }
 
 fn mark_writable_descriptor_buffers(
@@ -5489,6 +5571,8 @@ mod tests {
                 crate::images::GraphicsDynamicState {
                     viewport: None,
                     scissor: None,
+                    depth_bias: false,
+                    blend_constant: None,
                 },
             );
         }
@@ -5632,6 +5716,8 @@ mod tests {
                 crate::images::GraphicsDynamicState {
                     viewport: None,
                     scissor: None,
+                    depth_bias: false,
+                    blend_constant: None,
                 },
             );
         }
