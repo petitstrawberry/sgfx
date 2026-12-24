@@ -153,13 +153,18 @@ pub(super) fn begin(
             }
             other => other,
         });
+        let format = crate::images::attachment_format(
+            image.format,
+            view.desc.format(),
+            rt.capabilities.supports_srgb_color_attachments(),
+        );
         if !image.usable()
             || !image.usage.contains(if depth {
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
             } else {
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
             })
-            || Some(view.desc.format()) != crate::images::texture_format(image.format)
+            || format.is_none()
             || view.components != [0, 1, 2, 3]
             || (depth && view.desc.base_mip_level() != 0)
             || view.desc.mip_level_count() != 1
@@ -182,11 +187,12 @@ pub(super) fn begin(
             );
             return Err(UNSUPPORTED);
         }
+        let format = format.ok_or(UNSUPPORTED)?;
         if depth {
             depth_format = image.format;
             read_only = layout == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
         } else {
-            formats.push(image.format);
+            formats.push(format);
             if layout == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                 || layout == vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
             {
@@ -203,7 +209,7 @@ pub(super) fn begin(
         clears.push(a.clear);
         descriptions.push(
             vk::AttachmentDescription::default()
-                .format(image.format)
+                .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .load_op(a.load)
                 .store_op(a.store)

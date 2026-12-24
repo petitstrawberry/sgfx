@@ -323,14 +323,22 @@ unsafe extern "system" fn create_image(
         }
         let allocation_format = if flags
             .contains(vk::ImageCreateFlags::EXTENDED_USAGE | vk::ImageCreateFlags::MUTABLE_FORMAT)
-            && image_usage.contains(vk::ImageUsageFlags::STORAGE)
-            && format == vk::Format::R8G8B8A8_SRGB
+            && (image_usage.contains(vk::ImageUsageFlags::STORAGE)
+                || !runtime.capabilities.supports_srgb_color_attachments())
         {
-            vk::Format::R8G8B8A8_UNORM
+            linear_format(format)
         } else {
             format
         };
         let ir_format = texture_format(allocation_format).ok_or(UNSUPPORTED)?;
+        // Cube storage has exactly six faces, and there are no cube arrays. Mesa's
+        // Zink asks for 36 layers and only ever uses the first cube. Views and
+        // transfers that name a later layer are refused when they are made.
+        let stored_layers = if flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) {
+            6
+        } else {
+            array_layers
+        };
         // Narrow-to-RGBA transfer blits sample a swizzled view to synthesize
         // the missing color channels and alpha on the GPU.
         if image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
@@ -357,7 +365,8 @@ unsafe extern "system" fn create_image(
         if matches!(
             format,
             vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB
-        ) && !runtime.capabilities.supports_srgb_color_attachments()
+        ) && allocation_format == format
+            && !runtime.capabilities.supports_srgb_color_attachments()
             && image_usage.intersects(
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
                     | vk::ImageUsageFlags::INPUT_ATTACHMENT
@@ -402,7 +411,7 @@ unsafe extern "system" fn create_image(
             .map_err(|_| INVALID)?
             .with_mip_level_count(mip_levels)
             .map_err(|_| UNSUPPORTED)?
-            .with_array_layer_count(array_layers)
+            .with_array_layer_count(stored_layers)
             .map_err(|_| UNSUPPORTED)?
             .with_cube_compatible(flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE))
             .map_err(|_| UNSUPPORTED)?
@@ -584,9 +593,6 @@ unsafe extern "system" fn create_image_view(
             vk::ComponentSwizzle::ONE => 5,
             _ => return UNSUPPORTED,
         };
-    }
-    if components != [0, 1, 2, 3] && info.format == vk::Format::D32_SFLOAT {
-        return UNSUPPORTED;
     }
     let image = info.image;
     let view_type = info.view_type;
@@ -996,10 +1002,16 @@ unsafe fn shader_stages(
 pub(crate) struct GraphicsDynamicState {
     pub viewport: Option<vk::Viewport>,
     pub scissor: Option<vk::Rect2D>,
+    /// The bias comes from vkCmdSetDepthBias instead of the pipeline.
+    pub depth_bias: bool,
+    /// Constant from the pipeline, or `None` when vkCmdSetBlendConstants sets it.
+    pub blend_constant: Option<[f32; 4]>,
 }
 
 struct GraphicsState {
     dynamic: GraphicsDynamicState,
+    logic_op: Option<ir::LogicOp>,
+    primitive_restart: bool,
     colors: Vec<(ir::BlendState, ir::ColorWriteMask)>,
     extent: vk::Extent2D,
     vertex: Vec<ir::VertexBufferLayout>,
@@ -1069,7 +1081,6 @@ unsafe fn vertex_layout(
                 vk::VertexInputRate::VERTEX | vk::VertexInputRate::INSTANCE
             )
             || binding.stride > 2048
-            || !binding.stride.is_multiple_of(4)
             || buffers
                 .insert(
                     binding.binding,
@@ -1091,10 +1102,7 @@ unsafe fn vertex_layout(
         vertex.p_vertex_attribute_descriptions,
         vertex.vertex_attribute_description_count as usize,
     ) {
-        if attribute.location >= 16
-            || attribute.offset > 2047
-            || !attribute.offset.is_multiple_of(4)
-        {
+        if attribute.location >= 16 || attribute.offset > 2047 {
             return Err(UNSUPPORTED);
         }
         let format = match attribute.format {
@@ -1155,6 +1163,28 @@ unsafe fn vertex_layout(
 
 // Vulkan's color factors use As/Ad for the alpha component. Normalize those
 // aliases before passing independent RGB/alpha factors to SGFX backends.
+fn logic_op(value: vk::LogicOp) -> Result<ir::LogicOp, vk::Result> {
+    Ok(match value {
+        vk::LogicOp::CLEAR => ir::LogicOp::Clear,
+        vk::LogicOp::AND => ir::LogicOp::And,
+        vk::LogicOp::AND_REVERSE => ir::LogicOp::AndReverse,
+        vk::LogicOp::COPY => ir::LogicOp::Copy,
+        vk::LogicOp::AND_INVERTED => ir::LogicOp::AndInverted,
+        vk::LogicOp::NO_OP => ir::LogicOp::NoOp,
+        vk::LogicOp::XOR => ir::LogicOp::Xor,
+        vk::LogicOp::OR => ir::LogicOp::Or,
+        vk::LogicOp::NOR => ir::LogicOp::Nor,
+        vk::LogicOp::EQUIVALENT => ir::LogicOp::Equivalent,
+        vk::LogicOp::INVERT => ir::LogicOp::Invert,
+        vk::LogicOp::OR_REVERSE => ir::LogicOp::OrReverse,
+        vk::LogicOp::COPY_INVERTED => ir::LogicOp::CopyInverted,
+        vk::LogicOp::OR_INVERTED => ir::LogicOp::OrInverted,
+        vk::LogicOp::NAND => ir::LogicOp::Nand,
+        vk::LogicOp::SET => ir::LogicOp::Set,
+        _ => return Err(UNSUPPORTED),
+    })
+}
+
 fn blend_factor(value: vk::BlendFactor, alpha: bool) -> Result<ir::BlendFactor, vk::Result> {
     Ok(match value {
         vk::BlendFactor::ZERO => ir::BlendFactor::Zero,
@@ -1171,6 +1201,18 @@ fn blend_factor(value: vk::BlendFactor, alpha: bool) -> Result<ir::BlendFactor, 
         vk::BlendFactor::ONE_MINUS_SRC_COLOR => ir::BlendFactor::OneMinusSourceColor,
         vk::BlendFactor::DST_COLOR => ir::BlendFactor::DestinationColor,
         vk::BlendFactor::ONE_MINUS_DST_COLOR => ir::BlendFactor::OneMinusDestinationColor,
+        vk::BlendFactor::CONSTANT_ALPHA if !alpha => ir::BlendFactor::ConstantAlpha,
+        vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA if !alpha => {
+            ir::BlendFactor::OneMinusConstantAlpha
+        }
+        vk::BlendFactor::CONSTANT_COLOR | vk::BlendFactor::CONSTANT_ALPHA => {
+            ir::BlendFactor::Constant
+        }
+        vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR | vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA => {
+            ir::BlendFactor::OneMinusConstant
+        }
+        vk::BlendFactor::SRC_ALPHA_SATURATE if alpha => ir::BlendFactor::One,
+        vk::BlendFactor::SRC_ALPHA_SATURATE => ir::BlendFactor::SourceAlphaSaturated,
         _ => return Err(UNSUPPORTED),
     })
 }
@@ -1196,6 +1238,8 @@ unsafe fn graphics_state(
     let mut dynamic_viewport = false;
     let mut dynamic_scissor = false;
     let mut dynamic_depth_bias = false;
+    let mut dynamic_blend_constants = false;
+    let mut dynamic_line_width = false;
     if let Some(dynamic) = info.p_dynamic_state.as_ref() {
         if dynamic.s_type != vk::StructureType::PIPELINE_DYNAMIC_STATE_CREATE_INFO
             || !dynamic.p_next.is_null()
@@ -1210,9 +1254,9 @@ unsafe fn graphics_state(
                 vk::DynamicState::VIEWPORT if !dynamic_viewport => dynamic_viewport = true,
                 vk::DynamicState::SCISSOR if !dynamic_scissor => dynamic_scissor = true,
                 vk::DynamicState::DEPTH_BIAS => dynamic_depth_bias = true,
-                vk::DynamicState::LINE_WIDTH
-                | vk::DynamicState::BLEND_CONSTANTS
-                | vk::DynamicState::STENCIL_REFERENCE
+                vk::DynamicState::BLEND_CONSTANTS => dynamic_blend_constants = true,
+                vk::DynamicState::LINE_WIDTH => dynamic_line_width = true,
+                vk::DynamicState::STENCIL_REFERENCE
                 | vk::DynamicState::STENCIL_COMPARE_MASK
                 | vk::DynamicState::STENCIL_WRITE_MASK => (),
                 _ => return Err(UNSUPPORTED),
@@ -1243,24 +1287,22 @@ unsafe fn graphics_state(
                 | vk::PrimitiveTopology::LINE_STRIP
                 | vk::PrimitiveTopology::POINT_LIST
         )
-        || assembly.primitive_restart_enable != vk::FALSE
         || !viewport.p_next.is_null()
         || !viewport.flags.is_empty()
         || viewport.viewport_count != 1
         || viewport.scissor_count != 1
         || (!dynamic_viewport && viewport.p_viewports.is_null())
         || (!dynamic_scissor && viewport.p_scissors.is_null())
-        || !raster.p_next.is_null()
         || !raster.flags.is_empty()
-        || raster.depth_clamp_enable != vk::FALSE
         || raster.rasterizer_discard_enable != vk::FALSE
-        || raster.polygon_mode != vk::PolygonMode::FILL
         || !matches!(
             raster.cull_mode,
             vk::CullModeFlags::NONE | vk::CullModeFlags::FRONT | vk::CullModeFlags::BACK
         )
-        || raster.depth_bias_clamp != 0.0
-        || raster.line_width != 1.0
+        || (raster.depth_bias_enable == vk::TRUE
+            && !dynamic_depth_bias
+            && raster.depth_bias_clamp != 0.0)
+        || (raster.line_width != 1.0 && !dynamic_line_width)
         || !matches!(
             raster.front_face,
             vk::FrontFace::CLOCKWISE | vk::FrontFace::COUNTER_CLOCKWISE
@@ -1274,11 +1316,24 @@ unsafe fn graphics_state(
         || (!samples.p_sample_mask.is_null() && *samples.p_sample_mask & 1 == 0)
         || !blend.p_next.is_null()
         || !blend.flags.is_empty()
-        || blend.logic_op_enable != vk::FALSE
         || blend.attachment_count > ir::MAX_COLOR_ATTACHMENTS as u32
         || (blend.attachment_count != 0 && blend.p_attachments.is_null())
     {
         return Err(UNSUPPORTED);
+    }
+    // Without this record depth clamping replaces clipping. With it, clipping is
+    // chosen on its own, and clamping only shows once clipping is off.
+    let mut depth_clamp = raster.depth_clamp_enable == vk::TRUE;
+    let mut node = raster.p_next.cast::<vk::BaseInStructure<'_>>();
+    while let Some(base) = node.as_ref() {
+        if base.s_type != vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT
+        {
+            return Err(UNSUPPORTED);
+        }
+        depth_clamp = (*node.cast::<vk::PipelineRasterizationDepthClipStateCreateInfoEXT<'_>>())
+            .depth_clip_enable
+            == vk::FALSE;
+        node = base.p_next;
     }
     if let Some(depth) = info.p_depth_stencil_state.as_ref()
         && (depth.s_type != vk::StructureType::PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
@@ -1390,11 +1445,26 @@ unsafe fn graphics_state(
         dynamic: GraphicsDynamicState {
             viewport: view,
             scissor,
+            depth_bias: dynamic_depth_bias && raster.depth_bias_enable == vk::TRUE,
+            blend_constant: (!dynamic_blend_constants).then_some(blend.blend_constants),
         },
+        logic_op: if blend.logic_op_enable == vk::TRUE {
+            Some(logic_op(blend.logic_op)?)
+        } else {
+            None
+        },
+        primitive_restart: assembly.primitive_restart_enable == vk::TRUE,
         colors,
         vertex: vertex_layout(vertex)?,
         depth,
         raster: ir::RasterState::new(cull, front)
+            .with_depth_clamp(depth_clamp)
+            .with_polygon_mode(match raster.polygon_mode {
+                vk::PolygonMode::FILL => ir::PolygonMode::Fill,
+                vk::PolygonMode::LINE => ir::PolygonMode::Line,
+                vk::PolygonMode::POINT => ir::PolygonMode::Point,
+                _ => return Err(UNSUPPORTED),
+            })
             .with_depth_bias(
                 if raster.depth_bias_enable == vk::TRUE && !dynamic_depth_bias {
                     raster.depth_bias_constant_factor
@@ -1562,6 +1632,21 @@ unsafe extern "system" fn create_graphics_pipelines(
                         .map_err(|_| INVALID)?,
                     );
                 }
+                let capabilities = &runtime.capabilities;
+                let constant_alpha = targets.iter().any(|target| target.blend().uses_constant());
+                let records = state
+                    .vertex
+                    .iter()
+                    .any(|layout| layout.stride() == 0 || !layout.attributes_within_stride());
+                if (state.raster.depth_clamp() && !capabilities.supports_depth_clamp())
+                    || ((state.logic_op.is_some()
+                        || state.raster.polygon_mode() != ir::PolygonMode::Fill)
+                        && !capabilities.supports_logic_ops())
+                    || ((state.primitive_restart || constant_alpha || records)
+                        && !capabilities.supports_extended_draw_state())
+                {
+                    return Err(UNSUPPORTED);
+                }
                 let target_format = targets[0].format();
                 let input_depths = pass.input_depths(subpass_index);
                 if state.vertex.iter().any(|v| v.instance_divisor() != 1)
@@ -1699,7 +1784,9 @@ unsafe extern "system" fn create_graphics_pipelines(
                 .with_vertex_buffers(state.vertex)
                 .map_err(|_| INVALID)?
                 .with_color_targets(targets)
-                .map_err(|_| INVALID)?;
+                .map_err(|_| INVALID)?
+                .with_logic_op(state.logic_op)
+                .with_primitive_restart(state.primitive_restart);
                 if subpass.read_only_depth && state.depth.is_some_and(|d| d.write_enabled()) {
                     return Err(INVALID);
                 }
@@ -1707,11 +1794,9 @@ unsafe extern "system" fn create_graphics_pipelines(
                     desc = desc
                         .with_depth_state(state.depth.ok_or(UNSUPPORTED)?)
                         .map_err(|_| INVALID)?;
-                } else if state.depth.is_some_and(|depth| {
-                    depth.write_enabled() || depth.compare() != ir::CompareFunction::Always
-                }) {
-                    return Err(UNSUPPORTED);
                 }
+                // Without a depth attachment Vulkan skips the depth test, so the
+                // pipeline's depth state has nothing to apply to.
                 let id = runtime
                     .table
                     .define_programmable_render_pipeline(desc)
@@ -1797,12 +1882,34 @@ pub(crate) fn extended_image_usage(
     flags: vk::ImageCreateFlags,
 ) -> vk::ImageUsageFlags {
     let mut usage = image_usage(format);
-    if flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
-        && format == vk::Format::R8G8B8A8_SRGB
-    {
-        usage |= image_usage(vk::Format::R8G8B8A8_UNORM);
+    if flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE) {
+        usage |= image_usage(linear_format(format));
     }
     usage
+}
+
+/// The format that stores the same texels without the sRGB transfer function.
+pub(crate) fn linear_format(format: vk::Format) -> vk::Format {
+    match format {
+        vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+        vk::Format::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_UNORM,
+        other => other,
+    }
+}
+
+/// The format in which a color view renders, when it can be an attachment.
+///
+/// An sRGB image that was created with extended usage also renders through its
+/// linear views, which needs no sRGB attachment support.
+pub(crate) fn attachment_format(
+    image: vk::Format,
+    view: ir::TextureFormat,
+    srgb_attachments: bool,
+) -> Option<vk::Format> {
+    let format = [image, linear_format(image)]
+        .into_iter()
+        .find(|&f| texture_format(f) == Some(view))?;
+    (srgb_attachments || linear_format(format) == format).then_some(format)
 }
 
 #[cfg(test)]
@@ -1836,10 +1943,26 @@ mod tests {
             assert_eq!(blend_factor(factor, false), Ok(rgb));
             assert_eq!(blend_factor(factor, true), Ok(alpha));
         }
+        assert_eq!(
+            blend_factor(vk::BlendFactor::CONSTANT_ALPHA, false),
+            Ok(ir::BlendFactor::ConstantAlpha)
+        );
+        assert_eq!(
+            blend_factor(vk::BlendFactor::CONSTANT_ALPHA, true),
+            Ok(ir::BlendFactor::Constant)
+        );
+        assert_eq!(
+            blend_factor(vk::BlendFactor::SRC_ALPHA_SATURATE, false),
+            Ok(ir::BlendFactor::SourceAlphaSaturated)
+        );
+        assert_eq!(
+            blend_factor(vk::BlendFactor::SRC_ALPHA_SATURATE, true),
+            Ok(ir::BlendFactor::One)
+        );
         for alpha in [false, true] {
             assert_eq!(
                 blend_factor(vk::BlendFactor::CONSTANT_COLOR, alpha),
-                Err(UNSUPPORTED)
+                Ok(ir::BlendFactor::Constant)
             );
             assert_eq!(
                 blend_factor(vk::BlendFactor::SRC1_COLOR, alpha),
@@ -1931,7 +2054,7 @@ mod tests {
             stride: 12,
             input_rate: vk::VertexInputRate::VERTEX,
         }];
-        let mut attributes = [
+        let attributes = [
             vk::VertexInputAttributeDescription {
                 location: 0,
                 binding: 0,
@@ -1958,11 +2081,17 @@ mod tests {
             parsed.attributes()[1],
             ir::VertexAttribute::new(1, ir::VertexFormat::Float32, 8)
         );
-        attributes[1].offset = 12;
+        // Stride 0 repeats one record for every vertex.
+        let constant = [vk::VertexInputBindingDescription {
+            stride: 0,
+            ..bindings[0]
+        }];
         let info = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&bindings)
+            .vertex_binding_descriptions(&constant)
             .vertex_attribute_descriptions(&attributes);
-        assert_eq!(unsafe { vertex_layout(&info) }, Err(UNSUPPORTED));
+        let parsed = unsafe { vertex_layout(&info) }.unwrap().remove(0);
+        assert_eq!(parsed.stride(), 0);
+        assert_eq!(parsed.attributes()[1].offset(), 8);
     }
 
     #[test]
@@ -1999,11 +2128,20 @@ mod tests {
             .vertex_attribute_descriptions(&attributes);
         assert_eq!(unsafe { vertex_layout(&duplicate) }, Err(UNSUPPORTED));
         attributes[1].location = 1;
+        // Records may overlap: the stride does not have to cover every attribute.
         attributes[1].offset = 16;
-        let overflow = vk::PipelineVertexInputStateCreateInfo::default()
+        let overlapping = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
             .vertex_attribute_descriptions(&attributes);
-        assert_eq!(unsafe { vertex_layout(&overflow) }, Err(UNSUPPORTED));
+        let parsed = unsafe { vertex_layout(&overlapping) }.unwrap().remove(0);
+        assert_eq!(parsed.stride(), 28);
+        assert_eq!(parsed.attributes()[1].offset(), 16);
+        attributes[1].offset = 2048;
+        let distant = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&bindings)
+            .vertex_attribute_descriptions(&attributes);
+        assert_eq!(unsafe { vertex_layout(&distant) }, Err(UNSUPPORTED));
+        attributes[1].offset = 12;
         let bindings = [vk::VertexInputBindingDescription {
             input_rate: vk::VertexInputRate::from_raw(99),
             ..bindings[0]
@@ -2216,11 +2354,37 @@ mod tests {
                 expected
             );
             let wide = raster.line_width(2.0);
-            assert!(unsafe { graphics_state(&line_base.rasterization_state(&wide)) }.is_err());
+            let fixed_line = base
+                .input_assembly_state(&line_assembly)
+                .rasterization_state(&wide);
+            assert!(unsafe { graphics_state(&fixed_line) }.is_err());
             let restarted = line_assembly.primitive_restart_enable(true);
-            assert!(unsafe { graphics_state(&base.input_assembly_state(&restarted)) }.is_err());
+            let parsed = unsafe { graphics_state(&base.input_assembly_state(&restarted)) }.unwrap();
+            assert!(parsed.primitive_restart);
         }
         let adjacency = assembly.topology(vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY);
         assert!(unsafe { graphics_state(&base.input_assembly_state(&adjacency)) }.is_err());
+    }
+}
+
+#[cfg(test)]
+mod srgb_attachment_tests {
+    use super::*;
+
+    #[test]
+    fn extended_srgb_images_render_only_through_linear_views_without_native_support() {
+        let srgb = vk::Format::R8G8B8A8_SRGB;
+        let unorm = vk::Format::R8G8B8A8_UNORM;
+        let encoded = ir::TextureFormat::Rgba8UnormSrgb;
+        let linear = ir::TextureFormat::Rgba8Unorm;
+        assert_eq!(attachment_format(srgb, linear, false), Some(unorm));
+        assert_eq!(attachment_format(srgb, encoded, false), None);
+        assert_eq!(attachment_format(srgb, encoded, true), Some(srgb));
+        assert_eq!(attachment_format(unorm, linear, false), Some(unorm));
+        assert_eq!(attachment_format(unorm, encoded, true), None);
+        assert_eq!(
+            attachment_format(unorm, ir::TextureFormat::Bgra8Unorm, true),
+            None
+        );
     }
 }

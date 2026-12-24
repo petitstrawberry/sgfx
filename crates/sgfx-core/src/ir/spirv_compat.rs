@@ -6,6 +6,10 @@ use alloc::vec::Vec;
 /// from its strict parser allowlist. Adapt just that declaration (and its
 /// pre-1.3 extension spelling); all actual operations still pass its validator
 /// and this compiler's explicit builtin lowering.
+///
+/// Undefined values declared inside a function move to module scope. Naga 24
+/// reads the local form as a zero value in the middle of an emitted range, which
+/// its own validator rejects.
 pub fn naga24_spirv(words: &[u32]) -> Result<Vec<u32>> {
     if words.len() < 5 || words[0] != 0x07230203 || words[3] == 0 {
         return Err(Error::InvalidDescriptor);
@@ -85,8 +89,22 @@ pub fn naga24_spirv(words: &[u32]) -> Result<Vec<u32>> {
         };
     }
     let mut result = words[..5].to_vec();
-    for inst in instructions {
+    let body = instructions
+        .iter()
+        .position(|i| i[0] & 65535 == 54)
+        .unwrap_or(instructions.len());
+    let undefined = instructions[body..]
+        .iter()
+        .filter(|i| i[0] & 65535 == 1)
+        .flat_map(|i| i.iter().copied())
+        .collect::<Vec<_>>();
+    for (index, inst) in instructions.into_iter().enumerate() {
         let op = inst[0] & 65535;
+        if index == body {
+            result.extend_from_slice(&undefined);
+        } else if index > body && op == 1 {
+            continue;
+        }
         let draw_cap = op == 17 && inst.get(1) == Some(&4427);
         let draw_extension = op == 10
             && inst[1..]
@@ -130,4 +148,44 @@ pub fn naga24_spirv(words: &[u32]) -> Result<Vec<u32>> {
     }
     result[3] = bound;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_undefined_values_move_before_the_first_function() {
+        let words = [
+            0x0723_0203,
+            0x0001_0300,
+            0,
+            20,
+            0,
+            (3 << 16) | 22, // %1 = OpTypeFloat 32
+            1,
+            32,
+            (3 << 16) | 1, // %2 = OpUndef %1, already at module scope
+            1,
+            2,
+            (5 << 16) | 54, // OpFunction
+            3,
+            4,
+            0,
+            5,
+            (2 << 16) | 248, // OpLabel
+            6,
+            (3 << 16) | 1, // %7 = OpUndef %1
+            1,
+            7,
+            (1 << 16) | 253, // OpReturn
+            (1 << 16) | 56,  // OpFunctionEnd
+        ];
+        let adapted = naga24_spirv(&words).unwrap();
+        assert_eq!(adapted[..11], words[..11]);
+        assert_eq!(adapted[11..14], [(3 << 16) | 1, 1, 7]);
+        assert_eq!(adapted[14..21], words[11..18]);
+        assert_eq!(adapted[21..], words[21..]);
+        assert_eq!(naga24_spirv(&adapted).unwrap(), adapted);
+    }
 }

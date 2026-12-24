@@ -347,7 +347,7 @@ fn descriptors_reject_duplicate_bindings_empty_visibility_and_invalid_storage_fo
 }
 
 #[test]
-fn owned_viewports_validate_values_attachment_bounds_and_pass_scope() {
+fn owned_viewports_validate_values_and_pass_scope_beyond_attachment_bounds() {
     assert_eq!(
         Viewport::new(0.0, 0.0, 0.0, 8.0, 0.0, 1.0),
         Err(Error::InvalidValue)
@@ -403,16 +403,21 @@ fn owned_viewports_validate_values_attachment_bounds_and_pass_scope() {
     ])
     .validate(&table)
     .unwrap();
-    let outside = Viewport::new(2.0, 0.0, 7.0, 8.0, 0.0, 1.0).unwrap();
-    assert_eq!(
+    // Clipping belongs to the attachment and scissor, not to the viewport.
+    for outside in [
+        Viewport::new(2.0, 0.0, 7.0, 8.0, 0.0, 1.0).unwrap(),
+        Viewport::new(-3.0, -4.0, 16.0, 32.0, 0.0, 1.0).unwrap(),
+        Viewport::new(-64.0, 0.0, 8.0, 8.0, 0.0, 1.0).unwrap(),
+    ] {
+        assert!(!outside.is_within(Extent2D::new(8, 8).unwrap()));
         OwnedCommandBuffer::new(vec![
-            begin,
+            begin.clone(),
             OwnedCommand::SetViewport(outside),
-            OwnedCommand::EndRenderPass
+            OwnedCommand::EndRenderPass,
         ])
-        .validate(&table),
-        Err(Error::OutOfBounds)
-    );
+        .validate(&table)
+        .unwrap();
+    }
     assert_eq!(
         OwnedCommandBuffer::new(vec![OwnedCommand::SetViewport(valid)]).validate(&table),
         Err(Error::InvalidDescriptor)
@@ -785,7 +790,7 @@ fn storage_texture_write_requires_barrier_before_using_it_as_attachment() {
 }
 
 #[test]
-fn buffer_copy_rejects_foreign_alias_misaligned_and_overflow_ranges() {
+fn buffer_copy_rejects_foreign_alias_and_overflow_ranges() {
     let table = ResourceTable::new();
     #[cfg(feature = "backend-abi")]
     table.enable_abi_commands();
@@ -805,10 +810,6 @@ fn buffer_copy_rejects_foreign_alias_misaligned_and_overflow_ranges() {
         Err(Error::ResourceAccessConflict)
     );
     assert_eq!(
-        encoder.copy_buffer_to_buffer(source, 1, destination, 0, 4),
-        Err(Error::InvalidValue)
-    );
-    assert_eq!(
         encoder.copy_buffer_to_buffer(source, 512, destination, 0, 4),
         Err(Error::OutOfBounds)
     );
@@ -819,7 +820,11 @@ fn buffer_copy_rejects_foreign_alias_misaligned_and_overflow_ranges() {
     encoder
         .copy_buffer_to_buffer(source, 0, destination, 0, 16)
         .unwrap();
-    assert_eq!(encoder.finish().unwrap().command_count(), 1);
+    // Copies are byte-granular; a backend that needs alignment refuses them.
+    encoder
+        .copy_buffer_to_buffer(source, 1, destination, 32, 3)
+        .unwrap();
+    assert_eq!(encoder.finish().unwrap().command_count(), 2);
 }
 
 #[test]

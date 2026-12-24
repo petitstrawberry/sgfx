@@ -52,6 +52,20 @@ remain incomplete.
   the Metal bridge retires GL work before sampling a Metal GPU completion marker.
   A failed clock probe leaves timestamps disabled.
 
+- Native VirGL adapters add the state Mesa Zink needs for desktop GL: depth clamp
+  and clip control, logic operations, line and point polygon modes, dynamic blend
+  constants, constant and saturated blend factors, primitive restart, vertex
+  records that overlap or have stride zero, incomplete trailing primitives,
+  sampler LOD bias, custom border colors and non-seamless cube maps. Each needs
+  backend ABI flags `DEPTH_CLAMP`, `LOGIC_OPS` or `EXTENDED_DRAW_STATE`; without
+  them the matching feature or extension stays off.
+- Cube-compatible images store one cube, whatever layer count the application
+  asks for. Views and transfers of a later layer are refused.
+- sRGB images created with `MUTABLE_FORMAT` and `EXTENDED_USAGE` can be rendered
+  to through a linear view. sRGB attachment views remain unsupported on VirGL.
+- A draw that samples an image its own render pass writes is left out. Vulkan
+  gives it no defined result, and failing it would lose the whole device.
+
 - An actual C ABI `cdylib`, ICD interface negotiation (versions 2–5), scoped
   procedure lookup, instance/physical-device/device/queue/command-buffer
   dispatchable handles with the loader's required first word, and checked
@@ -523,6 +537,31 @@ and [dispatchable-object layout](https://github.com/KhronosGroup/Vulkan-Headers/
 Descriptor invalidation is specified by
 [`vkUpdateDescriptorSets`](https://docs.vulkan.org/refpages/latest/refpages/source/vkUpdateDescriptorSets.html).
 The Vulkan API version alone does not define an optional arbitrary subset.
+
+## QEMU virtio-gpu-gl through Zink
+
+A Linux QEMU on Scarlet can run its virglrenderer on Mesa Zink and this ICD, so a
+guest's GL reaches the GPU: guest GL, virglrenderer, Zink, `vulkan-sgfx`, SGFX
+VirGL. `scarlet-qemu-gl` in the `scarlet-linux-graphics` runtime sets the version
+overrides QEMU needs. Checked on 2026-12-24 with QEMU 10.0 under KVM on a
+Scarlet AArch64 guest, whose own GPU was VirGL on llvmpipe: Debian 13 with Xfce
+reports `virgl (zink Vulkan 1.0(SGFX Vulkan (...)))` and GL 2.1, and runs
+glxgears, xterm and GTK applications. This is not a performance result, nor a
+check on real hardware.
+
+Zink needs the `need_barriers` reference fix from the matching Mesa branch.
+Without it QEMU can crash when a guest frees buffers, such as at a guest reboot.
+
+Not available to the guest: stencil, 3D textures, multisampling, sRGB render
+targets, rendering to cube faces or array layers, and GL 3.0. In Xorg 21.1 this combination of GL 2.1 and
+`GL_EXT_gpu_shader4` also makes the X server exit when an application such as
+xterm draws core fonts. Hide the extension from it in the guest's `/etc/drirc`:
+
+```xml
+<driconf><device><application name="Xorg" executable="Xorg">
+<option name="mesa_extension_override" value="-GL_EXT_gpu_shader4"/>
+</application></device></driconf>
+```
 
 ## Skia Vulkan ABI work
 

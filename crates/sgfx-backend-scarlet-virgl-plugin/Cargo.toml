@@ -13,7 +13,7 @@ profile-submissions = ["sgfx-backend-scarlet-virgl/profile-submissions"]
 
 [target.'cfg(any(target_os = "scarlet", all(target_os = "linux", target_arch = "aarch64")))'.dependencies]
 sgfx-backend-abi = { path = "../sgfx-backend-abi" }
-sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "42cae2a18e3af42ba3692cbf89c0af81f8061e31", features = ["backend-abi"] }
+sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "39c77bf34041773f824ccbbf133f504b4251b768", features = ["backend-abi"] }
 sgfx-backend-scarlet-virgl = { path = "../sgfx-backend-scarlet-virgl", features = ["backend-abi"] }
 
 [lints.rust]

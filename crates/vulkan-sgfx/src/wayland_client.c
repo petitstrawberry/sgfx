@@ -164,6 +164,9 @@ int sgfx_wayland_available(struct sgfx_wayland *ctx, uint32_t index) {
         if (b->index == index) return !b->busy;
     return 0;
 }
+int sgfx_wayland_frame_ready(struct sgfx_wayland *ctx) {
+    return ctx && !ctx->lost && !ctx->frame;
+}
 int sgfx_wayland_present(struct sgfx_wayland *ctx, uint32_t index,
                          uint32_t width, uint32_t height) {
     if (sgfx_wayland_dispatch(ctx) < 0) return -1;

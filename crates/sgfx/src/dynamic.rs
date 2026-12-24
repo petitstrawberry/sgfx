@@ -100,6 +100,15 @@ impl Capabilities {
     pub fn supports_float_color(self) -> bool {
         self.0 & abi::FLOAT_COLOR_ATTACHMENTS != 0
     }
+    pub fn supports_depth_clamp(self) -> bool {
+        self.0 & abi::DEPTH_CLAMP != 0
+    }
+    pub fn supports_logic_ops(self) -> bool {
+        self.0 & abi::LOGIC_OPS != 0
+    }
+    pub fn supports_extended_draw_state(self) -> bool {
+        self.0 & abi::EXTENDED_DRAW_STATE != 0
+    }
     pub fn supports_depth_transfers(self) -> bool {
         self.0 & abi::DEPTH_TRANSFERS != 0
     }

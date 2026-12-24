@@ -238,6 +238,62 @@ mod tests {
     }
 
     #[test]
+    fn depth_comparisons_keep_their_only_component_under_a_swizzle() {
+        let words = [
+            0x0723_0203,
+            0x0001_0000,
+            0,
+            20,
+            0,
+            (4 << 16) | 71, // %1: set 2, binding 0
+            1,
+            34,
+            2,
+            (4 << 16) | 71,
+            1,
+            33,
+            0,
+            (3 << 16) | 22, // %2 = OpTypeFloat 32
+            2,
+            32,
+            (4 << 16) | 61, // %4 = OpLoad %3 %1
+            3,
+            4,
+            1,
+            (6 << 16) | 89, // OpImageSampleDrefImplicitLod
+            2,
+            5,
+            4,
+            6,
+            7,
+        ];
+        // Zink reads depth as red in every channel, or red with constants.
+        for mapping in [[0, 0, 0, 0], [0, 4, 4, 5]] {
+            let lowered = super::sampled_image_swizzles(&words, &vec![(2, 0, mapping)]).unwrap();
+            assert_eq!(lowered[5..], words[5..]);
+        }
+        assert!(super::sampled_image_swizzles(&words, &vec![(2, 0, [1, 1, 1, 1])]).is_err());
+    }
+
+    #[test]
+    fn captured_zink_gradient_with_undefined_values_compiles() {
+        // Mesa 25.0.7 ZINK_DEBUG=spirv capture of an X server gradient drawn by
+        // a virgl guest. It declares undefined scalars in its first block.
+        let words = include_bytes!("../tests/fixtures/zink/gradient.frag.spv")
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .collect();
+        let maps = [std::collections::BTreeMap::from([(4, 0)])];
+        let normalized = crate::resources::normalize_spirv_for_layout(words, &maps).unwrap();
+        sgfx_codegen_virgl::programmable::compile_shader(
+            &normalized,
+            sgfx::ir::ShaderStage::Fragment,
+            "main",
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn captured_zink_triangle_normalizes_and_compiles_both_stages() {
         // Mesa 25.0.7 ZINK_DEBUG=spirv capture from the SGFX clear/triangle
         // probe. These are actual generated shaders, not fixed replacements.
@@ -882,6 +938,11 @@ pub(crate) fn sampled_image_swizzles(
             && op.len() >= 4
             && let Some(mapping) = roots.get(&op[3])
         {
+            if matches!(opcode, 89 | 90 | 93 | 94 | 97) && mapping[0] == 0 {
+                // A depth comparison returns only the first component.
+                lowered.extend_from_slice(op);
+                continue;
+            }
             if !matches!(opcode, 87 | 88 | 91 | 92 | 95 | 98) {
                 return Err(unsupported);
             }

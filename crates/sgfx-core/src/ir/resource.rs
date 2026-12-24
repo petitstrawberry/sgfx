@@ -17,7 +17,7 @@ pub const MAX_TEXTURES: usize = 8_192;
 /// Maximum buffers held by one [`ResourceTable`].
 pub const MAX_BUFFERS: usize = 4_096;
 /// Maximum samplers held by one [`ResourceTable`].
-pub const MAX_SAMPLERS: usize = 256;
+pub const MAX_SAMPLERS: usize = 1024;
 /// Maximum render pipelines held by one [`ResourceTable`].
 pub const MAX_RENDER_PIPELINES: usize = 256;
 /// Maximum graphics and compute shader modules held by one shared table.
@@ -543,6 +543,9 @@ pub struct SamplerDesc {
     max_lod_bits: u32,
     compare: Option<super::CompareFunction>,
     anisotropy: u8,
+    lod_bias_bits: u32,
+    border_color: [u32; 4],
+    seamless_cube: bool,
 }
 
 impl SamplerDesc {
@@ -573,6 +576,9 @@ impl SamplerDesc {
             max_lod_bits: 0,
             compare: None,
             anisotropy: 1,
+            lod_bias_bits: 0,
+            border_color: [0; 4],
+            seamless_cube: true,
         }
     }
     /// Return the minification filter.
@@ -631,6 +637,43 @@ impl SamplerDesc {
     /// Maximum anisotropic sampling ratio, between one and sixteen.
     pub const fn anisotropy(self) -> u8 {
         self.anisotropy
+    }
+
+    /// Add a finite bias to the level of detail before it is clamped.
+    pub fn with_lod_bias(mut self, bias: f32) -> Result<Self> {
+        if !bias.is_finite() {
+            return Err(Error::InvalidValue);
+        }
+        self.lod_bias_bits = if bias == 0.0 { 0 } else { bias.to_bits() };
+        Ok(self)
+    }
+    /// Return the level-of-detail bias.
+    pub const fn lod_bias(self) -> f32 {
+        f32::from_bits(self.lod_bias_bits)
+    }
+
+    /// Set the color [`AddressMode::ClampToBorder`] reads outside the texture.
+    ///
+    /// The four components are kept as raw bits: floating-point for float and
+    /// normalized textures, integers for integer textures. The default, zero,
+    /// is transparent black for both.
+    pub const fn with_border_color(mut self, color: [u32; 4]) -> Self {
+        self.border_color = color;
+        self
+    }
+    /// Return the raw bits of the border color.
+    pub const fn border_color(self) -> [u32; 4] {
+        self.border_color
+    }
+
+    /// Choose whether filtering crosses the edges between cube faces.
+    pub const fn with_seamless_cube(mut self, seamless: bool) -> Self {
+        self.seamless_cube = seamless;
+        self
+    }
+    /// Return whether filtering crosses the edges between cube faces.
+    pub const fn seamless_cube(self) -> bool {
+        self.seamless_cube
     }
 
     /// Return mip-level filtering.

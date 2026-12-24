@@ -56,11 +56,7 @@ impl<'r, 'data> CommandEncoder<'r, 'data> {
         let dst = self.resources.buffer(destination)?;
         Self::require_buffer_usage(src.usage(), BufferUsage::COPY_SRC)?;
         Self::require_buffer_usage(dst.usage(), BufferUsage::COPY_DST)?;
-        if size == 0
-            || !source_offset.is_multiple_of(4)
-            || !destination_offset.is_multiple_of(4)
-            || !size.is_multiple_of(4)
-        {
+        if size == 0 {
             return Err(Error::InvalidValue);
         }
         Self::validate_byte_range(source_offset, size, src.size())?;
@@ -592,11 +588,16 @@ impl<'encoder, 'r, 'data> RenderPassEncoder<'encoder, 'r, 'data> {
     fn validate_programmable_count(
         &self,
         count: u32,
+        indexed: bool,
     ) -> Result<Rc<ProgrammableRenderPipelineDesc>> {
         let desc = self.encoder.resources.programmable_render_pipeline_shared(
             self.programmable_pipeline.ok_or(Error::PipelineNotSet)?,
         )?;
-        if !desc.topology().accepts_count(count) {
+        // Restart indices split the stream, so its length says nothing about the
+        // number of whole primitives in it.
+        if !(desc.topology().accepts_count(count)
+            || indexed && desc.primitive_restart() && count != 0)
+        {
             return Err(Error::InvalidValue);
         }
         Ok(desc)
@@ -635,7 +636,7 @@ impl<'encoder, 'r, 'data> RenderPassEncoder<'encoder, 'r, 'data> {
         first_instance
             .checked_add(instances)
             .ok_or(Error::Overflow)?;
-        let desc = self.validate_programmable_count(count)?;
+        let desc = self.validate_programmable_count(count, false)?;
         let last_vertex = first
             .checked_add(count)
             .and_then(|end| end.checked_sub(1))
@@ -645,9 +646,6 @@ impl<'encoder, 'r, 'data> RenderPassEncoder<'encoder, 'r, 'data> {
             let buffer_desc = self.encoder.resources.buffer(buffer)?;
             self.encoder
                 .check_buffer_access(buffer, BufferAccess::Vertex)?;
-            if !offset.is_multiple_of(4) {
-                return Err(Error::InvalidValue);
-            }
             // The last vertex only reads its declared attributes, not the
             // padding up to the next stride. This matters when two bindings
             // select interleaved attributes from one allocation at offsets
@@ -707,16 +705,13 @@ impl<'encoder, 'r, 'data> RenderPassEncoder<'encoder, 'r, 'data> {
         first_instance
             .checked_add(instances)
             .ok_or(Error::Overflow)?;
-        let desc = self.validate_programmable_count(count)?;
+        let desc = self.validate_programmable_count(count, true)?;
         first.checked_add(count).ok_or(Error::Overflow)?;
         for (slot, layout) in desc.vertex_buffers().iter().enumerate() {
             let (buffer, offset) = self.vertex_buffers[slot].ok_or(Error::VertexBufferNotSet)?;
             let buffer_desc = self.encoder.resources.buffer(buffer)?;
             self.encoder
                 .check_buffer_access(buffer, BufferAccess::Vertex)?;
-            if !offset.is_multiple_of(4) {
-                return Err(Error::InvalidValue);
-            }
             // Indices are opaque here; the backend checks the largest fetched
             // vertex. Require only the first vertex's actual attribute bytes.
             let attribute_end = layout

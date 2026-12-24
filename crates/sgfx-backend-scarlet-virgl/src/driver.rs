@@ -594,6 +594,11 @@ pub(crate) enum IrBlendFactor {
     OneMinusSourceColor,
     DestinationColor,
     OneMinusDestinationColor,
+    Constant,
+    OneMinusConstant,
+    ConstantAlpha,
+    OneMinusConstantAlpha,
+    SourceAlphaSaturated,
 }
 
 /// Portable blend arithmetic operation carried without backend protocol constants.
@@ -660,6 +665,9 @@ pub(crate) struct IrDepthState {
 #[derive(Clone, Copy)]
 pub(crate) struct IrPipelineState {
     pub(crate) depth_bias: [u32; 2],
+    pub(crate) depth_clamp: bool,
+    pub(crate) polygon_mode: crate::ir::PolygonMode,
+    pub(crate) logic_op: Option<crate::ir::LogicOp>,
     pub(crate) slot: usize,
     pub(crate) fragment: IrFragmentProgram,
     pub(crate) blend: IrBlendState,
@@ -699,6 +707,9 @@ pub(crate) struct IrSamplerState {
     pub(crate) max_lod: f32,
     pub(crate) compare: Option<crate::ir::CompareFunction>,
     pub(crate) anisotropy: u8,
+    pub(crate) lod_bias: f32,
+    pub(crate) border_color: [u32; 4],
+    pub(crate) seamless_cube: bool,
 }
 
 /// Draw-uniform constants sent to the GPU without CPU vertex transformation.
@@ -725,9 +736,19 @@ pub(crate) struct IrDraw {
     pub(crate) uniforms: IrUniforms,
     pub(crate) scissor: IrRect,
     pub(crate) viewport: Option<[f32; 6]>,
+    /// Bits of the RGBA blend constant when the pipeline reads it.
+    pub(crate) blend_constant: Option<[u32; 4]>,
 }
 
 pub(crate) fn draw_count_valid(draw: &IrDraw) -> bool {
+    if draw
+        .programmable
+        .as_ref()
+        .is_some_and(|draw| draw.index_buffer.is_some() && draw.pipeline.primitive_restart)
+    {
+        // Restart indices leave the number of whole primitives unknown.
+        return draw.vertex_count != 0;
+    }
     match draw
         .programmable
         .as_ref()
@@ -754,6 +775,7 @@ pub(crate) struct IrProgrammablePipeline {
     pub(crate) fragment: sgfx_codegen_virgl::programmable::CompiledShader,
     pub(crate) vertex_buffers: Vec<crate::ir::VertexBufferLayout>,
     pub(crate) topology: crate::ir::PrimitiveTopology,
+    pub(crate) primitive_restart: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

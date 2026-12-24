@@ -1,6 +1,5 @@
-//! States which have no effect on this pipeline subset.
-//! Constant blend factors, stencil tests and nonzero depth bias are rejected;
-//! supported triangles use unit-width rasterization and zero depth bias.
+//! Depth bias and blend constants, and states without effect on this pipeline
+//! subset: stencil tests are rejected and lines are one pixel wide.
 use super::*;
 fn inert(command: vk::CommandBuffer) {
     record(command, RecordedCommand::InertDynamicState);
@@ -13,8 +12,8 @@ unsafe extern "system" fn line(command: vk::CommandBuffer, width: f32) {
     }
 }
 unsafe extern "system" fn bias(command: vk::CommandBuffer, constant: f32, clamp: f32, slope: f32) {
-    if constant == 0.0 && clamp == 0.0 && slope == 0.0 {
-        inert(command);
+    if clamp == 0.0 && constant.is_finite() && slope.is_finite() {
+        record(command, RecordedCommand::SetDepthBias([constant, slope]));
     } else {
         record_error(command, vk::Result::ERROR_FEATURE_NOT_PRESENT);
     }
@@ -23,7 +22,9 @@ unsafe extern "system" fn blend(command: vk::CommandBuffer, values: *const [f32;
     if values.is_null() {
         record_error(command, vk::Result::ERROR_INITIALIZATION_FAILED);
     } else {
-        inert(command);
+        // Only finite constants have a defined result.
+        let values = (*values).map(|v| if v.is_finite() { v } else { 0.0 });
+        record(command, RecordedCommand::SetBlendConstants(values));
     }
 }
 unsafe extern "system" fn stencil(command: vk::CommandBuffer, faces: vk::StencilFaceFlags, _: u32) {

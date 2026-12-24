@@ -230,6 +230,14 @@ pub const IMPLICIT_RESOURCE_BARRIERS: u64 = 1 << 27;
 /// Up to 1024 bytes of push constants. Always accompanies `PUSH_CONSTANTS_128`,
 /// so a frontend that does not know this bit keeps the smaller limit.
 pub const PUSH_CONSTANTS_1024: u64 = 1 << 28;
+/// Depth clamping, including the CLMP pipeline-row tail.
+pub const DEPTH_CLAMP: u64 = 1 << 29;
+/// Logic operations and unfilled polygons, including the LOGC and POLY tails.
+pub const LOGIC_OPS: u64 = 1 << 30;
+/// Constant and saturated blend factors with command opcode 30, primitive
+/// restart with the RSTR tail, vertex records that overlap or repeat, buffer
+/// copies of any alignment, and the LODB, BORD and EDGE sampler-row tails.
+pub const EXTENDED_DRAW_STATE: u64 = 1 << 31;
 
 /// Optional timing extension; existing v2 table layouts remain unchanged.
 pub const TIMESTAMP_ENTRY: &[u8] = b"sgfx_backend_get_timestamp_api_v2\0";

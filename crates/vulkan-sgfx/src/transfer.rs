@@ -145,9 +145,114 @@ impl ImageReadbackRegion {
     }
 }
 
+/// The access the last barrier in `ops` announced for one mip level.
+fn announced(
+    ops: &[ir::OwnedCommand],
+    texture: ir::TextureId,
+    mip: u32,
+) -> Option<ir::TextureAccess> {
+    use ir::OwnedResourceBarrier as Barrier;
+    for op in ops.iter().rev() {
+        let ir::OwnedCommand::ResourceBarrier(barrier) = op else {
+            continue;
+        };
+        match barrier {
+            Barrier::Global => return None,
+            Barrier::Texture {
+                texture: id, after, ..
+            } if *id == texture => return Some(*after),
+            Barrier::TextureMip {
+                texture: id,
+                mip_level,
+                after,
+                ..
+            } if *id == texture && *mip_level == mip => return Some(*after),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Record transfers whose images may be in `GENERAL`. That layout allows reading
+/// and writing without another barrier, while the portable commands announce one
+/// access per mip level: switch to the needed one and back around the transfer.
+pub(crate) fn record(ops: &mut Vec<ir::OwnedCommand>, commands: Vec<ir::OwnedCommand>) {
+    use ir::{OwnedCommand as C, TextureAccess as A};
+    let mut needs: Vec<(ir::TextureId, u32, A)> = Vec::new();
+    for command in &commands {
+        let uses = match *command {
+            // The copy itself accepts either access for its own source.
+            C::CopyTextureToTexture {
+                source,
+                destination,
+                ..
+            } if source == destination => [Some((source, 0, A::CopySource)), None],
+            C::CopyTextureToTexture {
+                source,
+                destination,
+                ..
+            } => [
+                Some((source, 0, A::CopySource)),
+                Some((destination, 0, A::CopyDestination)),
+            ],
+            C::BlitTextureRegion {
+                source,
+                source_mip,
+                destination,
+                destination_mip,
+                ..
+            } => [
+                Some((source, source_mip, A::CopySource)),
+                Some((destination, destination_mip, A::CopyDestination)),
+            ],
+            C::WriteTexture { texture, .. } => [Some((texture, 0, A::CopyDestination)), None],
+            C::WriteTextureMip {
+                texture, mip_level, ..
+            }
+            | C::WriteTextureLayer {
+                texture, mip_level, ..
+            } => [Some((texture, mip_level, A::CopyDestination)), None],
+            _ => [None; 2],
+        };
+        for need in uses.into_iter().flatten() {
+            if !needs.contains(&need) {
+                needs.push(need);
+            }
+        }
+    }
+    let changes = needs
+        .into_iter()
+        .filter_map(|(texture, mip_level, access)| {
+            announced(ops, texture, mip_level)
+                .filter(|current| *current != access)
+                .map(|current| (texture, mip_level, current, access))
+        })
+        .collect::<Vec<_>>();
+    let barrier = |texture, mip_level, before, after| {
+        C::ResourceBarrier(ir::OwnedResourceBarrier::TextureMip {
+            texture,
+            mip_level,
+            before,
+            after,
+        })
+    };
+    ops.extend(
+        changes
+            .iter()
+            .map(|&(t, m, old, new)| barrier(t, m, old, new)),
+    );
+    ops.extend(commands);
+    ops.extend(
+        changes
+            .iter()
+            .map(|&(t, m, old, new)| barrier(t, m, new, old)),
+    );
+}
+
 /// Exact same-format color copies. Unlike blits, this uses the canonical
 /// CopyTextureToTexture operation: no sampling, gamma conversion or blending.
-/// The existing IR copy contract addresses only mip zero and a single layer.
+/// That operation addresses only mip zero; other levels use an unscaled nearest
+/// blit of the same format. Array layers remain outside this subset.
 pub(crate) fn copy_image(
     resources: &Resources,
     source: vk::Image,
@@ -177,7 +282,7 @@ pub(crate) fn copy_image(
     {
         return Err(invalid);
     }
-    if src.format != dst.format
+    if crate::images::linear_format(src.format) != crate::images::linear_format(dst.format)
         || !matches!(
             src.format,
             vk::Format::D32_SFLOAT
@@ -203,7 +308,6 @@ pub(crate) fn copy_image(
                 extent: vk::Extent3D| {
         let image_extent = image.mip_extent(subresource.mip_level)?;
         if subresource.aspect_mask != crate::images::image_aspect(image.format)
-            || subresource.mip_level != 0
             || subresource.base_array_layer != 0
             || subresource.layer_count != 1
             || offset.z != 0
@@ -224,7 +328,15 @@ pub(crate) fn copy_image(
     let rectangles = regions
         .iter()
         .map(|region| {
+            let mips = [
+                region.src_subresource.mip_level,
+                region.dst_subresource.mip_level,
+            ];
+            if mips != [0; 2] && src.format == vk::Format::D32_SFLOAT {
+                return Err(unsupported);
+            }
             Ok((
+                mips,
                 rect(
                     src,
                     region.src_subresource,
@@ -248,28 +360,31 @@ pub(crate) fn copy_image(
     };
     // Vulkan prohibits destination overlap and any source/destination overlap
     // across the complete region list, not merely within each individual pair.
-    for (i, &(_, destination)) in rectangles.iter().enumerate() {
+    for (i, &(mips, _, destination)) in rectangles.iter().enumerate() {
         if rectangles[..i]
             .iter()
-            .any(|&(_, other)| overlap(destination, other))
+            .any(|&(other_mips, _, other)| mips[1] == other_mips[1] && overlap(destination, other))
         {
             return Err(invalid);
         }
     }
     if source == destination {
+        if rectangles.iter().any(|&(m, ..)| m[0] == m[1] && m[0] != 0) {
+            return Err(unsupported);
+        }
         if source_layout != vk::ImageLayout::GENERAL
             || destination_layout != vk::ImageLayout::GENERAL
-            || rectangles
-                .iter()
-                .any(|&(a, _)| rectangles.iter().any(|&(_, b)| overlap(a, b)))
+            || rectangles.iter().any(|&(from, a, _)| {
+                rectangles
+                    .iter()
+                    .any(|&(to, _, b)| from[0] == to[1] && overlap(a, b))
+            })
         {
             return Err(invalid);
         }
-        // GENERAL read/write barriers cannot currently express both access
-        // roles on one canonical texture. Do not silently ignore that contract.
-        return Err(unsupported);
     }
-    if let (Some((a, offset_a)), Some((b, offset_b))) = (src.bound, dst.bound)
+    if source != destination
+        && let (Some((a, offset_a)), Some((b, offset_b))) = (src.bound, dst.bound)
         && a == b
         && offset_a < offset_b.saturating_add(dst.byte_size())
         && offset_b < offset_a.saturating_add(src.byte_size())
@@ -279,14 +394,25 @@ pub(crate) fn copy_image(
     }
     Ok(rectangles
         .into_iter()
-        .map(
-            |(source_rect, destination_rect)| ir::OwnedCommand::CopyTextureToTexture {
+        .map(|(mips, source_rect, destination_rect)| match mips {
+            [0, 0] => ir::OwnedCommand::CopyTextureToTexture {
                 source: src.id,
                 source_rect,
                 destination: dst.id,
                 destination_rect,
             },
-        )
+            // Between regions of one level the blit would sample its target.
+            [from, to] => ir::OwnedCommand::BlitTextureRegion {
+                source: src.id,
+                source_mip: from,
+                source_rect,
+                destination: dst.id,
+                destination_mip: to,
+                destination_rect,
+                filter: ir::FilterMode::Nearest,
+                flips: [false; 2],
+            },
+        })
         .collect())
 }
 
@@ -766,7 +892,7 @@ mod copy_image_tests {
         assert!(matches!(copy(&resources,&[region(0,0,0,0,1,1)]),Err(e) if e==invalid));
     }
     #[test]
-    fn image_copy_reports_unknown_subresources_formats_aliases_and_self_access() {
+    fn image_copy_reports_unknown_subresources_formats_and_aliases() {
         let unsupported = vk::Result::ERROR_FEATURE_NOT_PRESENT;
         let sub = vk::ImageSubresourceLayers::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -785,17 +911,39 @@ mod copy_image_tests {
         }
         let mut resources = resources();
         resources.images.get_mut(&src_handle()).unwrap().mip_levels = 2;
-        assert!(
-            matches!(copy(&resources,&[region(0,0,0,0,1,1).src_subresource(sub.mip_level(1))]),Err(e) if e==unsupported)
-        );
+        // A copy that touches another mip level becomes an unfiltered blit.
+        assert!(matches!(
+            copy(
+                &resources,
+                &[region(0, 0, 0, 0, 1, 1).src_subresource(sub.mip_level(1))]
+            )
+            .unwrap()[..],
+            [ir::OwnedCommand::BlitTextureRegion {
+                source_mip: 1,
+                destination_mip: 0,
+                filter: ir::FilterMode::Nearest,
+                ..
+            }]
+        ));
         resources.images.get_mut(&dst_handle()).unwrap().format = vk::Format::R8G8B8A8_UNORM;
         assert!(matches!(copy(&resources,&[region(0,0,0,0,1,1)]),Err(e) if e==unsupported));
         resources.images.get_mut(&dst_handle()).unwrap().format = vk::Format::B8G8R8A8_UNORM;
         resources.images.get_mut(&dst_handle()).unwrap().bound =
             resources.images[&src_handle()].bound;
         assert!(matches!(copy(&resources,&[region(0,0,0,0,1,1)]),Err(e) if e==unsupported));
-        assert!(
-            matches!(copy_image(&resources,src_handle(),vk::ImageLayout::GENERAL,src_handle(),vk::ImageLayout::GENERAL,&[region(0,0,4,0,2,2)]),Err(e) if e==unsupported)
+        // One image can be both ends as long as nothing written is also read.
+        assert_eq!(
+            copy_image(
+                &resources,
+                src_handle(),
+                vk::ImageLayout::GENERAL,
+                src_handle(),
+                vk::ImageLayout::GENERAL,
+                &[region(0, 0, 4, 0, 2, 2)]
+            )
+            .unwrap()
+            .len(),
+            1
         );
         // Source of the second region overlaps the first destination: cross-
         // region hazard must be rejected, not accepted as two disjoint pairs.
@@ -810,5 +958,95 @@ mod copy_image_tests {
             ),
             Err(vk::Result::ERROR_INITIALIZATION_FAILED)
         ));
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use ir::{OwnedCommand as C, OwnedResourceBarrier as B, TextureAccess as A};
+
+    fn textures() -> [ir::TextureId; 2] {
+        let table = ir::ResourceTable::new();
+        [(); 2].map(|()| {
+            table
+                .define_texture(
+                    ir::TextureDesc::new(
+                        ir::TextureFormat::Rgba8Unorm,
+                        ir::Extent2D::new(8, 8).unwrap(),
+                        ir::TextureUsage::COPY_SRC | ir::TextureUsage::COPY_DST,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+                .id()
+        })
+    }
+    fn blit(source: ir::TextureId, destination: ir::TextureId) -> C {
+        let area = ir::PixelRect::new(0, 0, 4, 4).unwrap();
+        C::BlitTextureRegion {
+            source,
+            source_mip: 0,
+            destination,
+            destination_mip: 0,
+            source_rect: area,
+            destination_rect: area,
+            filter: ir::FilterMode::Nearest,
+            flips: [false; 2],
+        }
+    }
+    fn announce(texture: ir::TextureId, after: A) -> C {
+        C::ResourceBarrier(B::TextureMip {
+            texture,
+            mip_level: 0,
+            before: A::Sampled,
+            after,
+        })
+    }
+    fn change(command: &C) -> Option<(ir::TextureId, A, A)> {
+        match command {
+            C::ResourceBarrier(B::TextureMip {
+                texture,
+                before,
+                after,
+                ..
+            }) => Some((*texture, *before, *after)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_general_image_changes_access_around_the_transfer_and_back() {
+        let [a, b] = textures();
+        // In GENERAL, the application's barrier named only the write.
+        let mut ops = vec![
+            announce(a, A::CopyDestination),
+            announce(b, A::CopyDestination),
+        ];
+        record(&mut ops, vec![blit(a, b)]);
+        assert_eq!(ops.len(), 5);
+        assert_eq!(
+            change(&ops[2]),
+            Some((a, A::CopyDestination, A::CopySource))
+        );
+        assert!(matches!(ops[3], C::BlitTextureRegion { .. }));
+        assert_eq!(
+            change(&ops[4]),
+            Some((a, A::CopySource, A::CopyDestination))
+        );
+        // What was announced before still holds, so the next transfer is alike.
+        record(&mut ops, vec![blit(b, a)]);
+        assert_eq!(
+            change(&ops[5]),
+            Some((b, A::CopyDestination, A::CopySource))
+        );
+    }
+
+    #[test]
+    fn matching_or_unannounced_accesses_add_nothing() {
+        let [a, b] = textures();
+        let mut ops = vec![announce(a, A::CopySource)];
+        record(&mut ops, vec![blit(a, b)]);
+        assert_eq!(ops.len(), 2);
     }
 }

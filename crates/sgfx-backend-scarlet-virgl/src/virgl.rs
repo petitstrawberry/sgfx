@@ -55,6 +55,7 @@ const VIRGL_CCMD_SET_INDEX_BUFFER: u32 = 11;
 const VIRGL_CCMD_RESOURCE_COPY_REGION: u32 = 17;
 const VIRGL_CCMD_BLIT: u32 = 16;
 const VIRGL_CCMD_SET_CONSTANT_BUFFER: u32 = 12;
+const VIRGL_CCMD_SET_BLEND_COLOR: u32 = 14;
 const VIRGL_CCMD_SET_SCISSOR_STATE: u32 = 15;
 const VIRGL_CCMD_BIND_SAMPLER_STATES: u32 = 18;
 const VIRGL_CCMD_BIND_SHADER: u32 = 31;
@@ -124,6 +125,11 @@ const PIPE_BLENDFACTOR_INV_SRC_COLOR: u32 = 18;
 const PIPE_BLENDFACTOR_INV_DST_COLOR: u32 = 21;
 const PIPE_BLENDFACTOR_SRC_ALPHA: u32 = 3;
 const PIPE_BLENDFACTOR_DST_ALPHA: u32 = 4;
+const PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE: u32 = 6;
+const PIPE_BLENDFACTOR_CONST_COLOR: u32 = 7;
+const PIPE_BLENDFACTOR_CONST_ALPHA: u32 = 8;
+const PIPE_BLENDFACTOR_INV_CONST_COLOR: u32 = 0x17;
+const PIPE_BLENDFACTOR_INV_CONST_ALPHA: u32 = 0x18;
 const PIPE_BLENDFACTOR_ZERO: u32 = 0x11;
 const PIPE_BLENDFACTOR_INV_SRC_ALPHA: u32 = 19;
 const PIPE_BLENDFACTOR_INV_DST_ALPHA: u32 = 20;
@@ -144,7 +150,7 @@ const PIPE_SWIZZLE_W: u32 = 3;
 const IR_VERTEX_BUFFER_BYTES: usize = MAX_IR_VERTICES * 10 * core::mem::size_of::<f32>();
 const IR_BUFFER_SLOTS: usize = crate::ir::MAX_BUFFERS;
 const IR_TEXTURE_SLOTS: usize = crate::ir::MAX_TEXTURES;
-const IR_SAMPLER_SLOTS: usize = 256;
+const IR_SAMPLER_SLOTS: usize = crate::ir::MAX_SAMPLERS;
 pub(crate) const IR_PROGRAMMABLE_PIPELINE_OFFSET: usize = crate::ir::MAX_RENDER_PIPELINES;
 const IR_PROGRAMMABLE_PIPELINE_SLOTS: usize = crate::ir::MAX_PROGRAMMABLE_RENDER_PIPELINES;
 const IR_PIPELINE_SLOTS: usize = IR_PROGRAMMABLE_PIPELINE_OFFSET + IR_PROGRAMMABLE_PIPELINE_SLOTS;
@@ -3489,6 +3495,9 @@ fn narrow_color_blit_submission(copy: IrTextureCopy) -> HandleResult<IrSubmissio
         vertex_buffer: None,
         pipeline: IrPipelineState {
             depth_bias: [0; 2],
+            depth_clamp: false,
+            polygon_mode: crate::ir::PolygonMode::Fill,
+            logic_op: None,
             slot: IR_BLIT_PIPELINE_SLOT,
             fragment: IrFragmentProgram::TextureRgba,
             blend: IrBlendState {
@@ -3515,6 +3524,9 @@ fn narrow_color_blit_submission(copy: IrTextureCopy) -> HandleResult<IrSubmissio
             max_lod: copy.source_mip as f32,
             compare: None,
             anisotropy: 1,
+            lod_bias: 0.0,
+            border_color: [0; 4],
+            seamless_cube: true,
         }),
         uniforms: IrUniforms {
             transform: [
@@ -3524,6 +3536,7 @@ fn narrow_color_blit_submission(copy: IrTextureCopy) -> HandleResult<IrSubmissio
         },
         scissor: dst,
         viewport: None,
+        blend_constant: None,
     });
     Ok(IrSubmission {
         clear_color: None,
@@ -3596,6 +3609,9 @@ fn ir_sampler_states_equal(left: IrSamplerState, right: IrSamplerState) -> bool 
     left.slot == right.slot
         && left.compare == right.compare
         && left.anisotropy == right.anisotropy
+        && left.lod_bias.to_bits() == right.lod_bias.to_bits()
+        && left.border_color == right.border_color
+        && left.seamless_cube == right.seamless_cube
         && ir_filter_modes_equal(left.min_filter, right.min_filter)
         && ir_filter_modes_equal(left.mag_filter, right.mag_filter)
         && ir_filter_modes_equal(left.mip_filter, right.mip_filter)
@@ -3745,6 +3761,9 @@ fn validate_programmable_draw(resources: &IrResources, draw: &IrDraw) -> HandleR
 fn ir_pipeline_states_equal(left: IrPipelineState, right: IrPipelineState) -> bool {
     left.slot == right.slot
         && left.depth_bias == right.depth_bias
+        && left.depth_clamp == right.depth_clamp
+        && left.polygon_mode == right.polygon_mode
+        && left.logic_op == right.logic_op
         && ir_fragment_programs_equal(left.fragment, right.fragment)
         && ir_blend_states_equal(left.blend, right.blend)
         && left.color_write_mask == right.color_write_mask
@@ -3846,10 +3865,7 @@ fn validate_ir_draw(
     vertices_len: usize,
 ) -> HandleResult<()> {
     if let Some([x, y, width, height, min_depth, max_depth]) = draw.viewport
-        && (crate::ir::Viewport::new(x, y, width, height, min_depth, max_depth).is_err()
-            || x + width > target_width as f32
-            || y.min(y + height) < 0.0
-            || y.max(y + height) > target_height as f32)
+        && crate::ir::Viewport::new(x, y, width, height, min_depth, max_depth).is_err()
     {
         return Err(HandleError::InvalidParameter);
     }
@@ -4882,6 +4898,7 @@ fn push_programmable_vertex_elements(
 #[derive(Default)]
 struct ProgrammableBindings {
     rasterizer: Option<u32>,
+    blend_constant: Option<[u32; 4]>,
     dsa: Option<u32>,
     pipeline: Option<(u32, u32, u32, u32)>,
     vertex_buffers: Option<[(u32, u32, u32); 8]>,
@@ -5052,6 +5069,15 @@ fn push_programmable_draw(
         push_bind_object(commands, VIRGL_OBJECT_RASTERIZER, state.rasterizer_handle);
         bindings.rasterizer = Some(state.rasterizer_handle);
     }
+    if let Some(constant) = draw.blend_constant
+        && bindings.blend_constant != Some(constant)
+    {
+        push_dword(commands, command_header(VIRGL_CCMD_SET_BLEND_COLOR, 0, 4));
+        for component in constant {
+            push_dword(commands, component);
+        }
+        bindings.blend_constant = Some(constant);
+    }
     let dsa = state.dsa_handle.unwrap_or(0);
     if bindings.dsa != Some(dsa) {
         push_bind_object(commands, VIRGL_OBJECT_DSA, dsa);
@@ -5175,6 +5201,13 @@ fn push_programmable_draw(
             binding.base_vertex,
             programmable.pipeline.topology,
             draw.instance_count,
+            programmable
+                .pipeline
+                .primitive_restart
+                .then_some(match binding.format {
+                    crate::ir::IndexFormat::Uint16 => u32::from(u16::MAX),
+                    crate::ir::IndexFormat::Uint32 => u32::MAX,
+                }),
         )
     } else {
         push_instanced_draw_parameters(
@@ -5185,6 +5218,7 @@ fn push_programmable_draw(
             0,
             programmable.pipeline.topology,
             draw.instance_count,
+            None,
         )
     }
 }
@@ -5249,9 +5283,9 @@ fn push_ir_pipeline(commands: &mut Vec<u8>, pipeline: &IrPipeline) {
                 .additional_color_blends
                 .iter()
                 .any(Option::is_some),
-        ),
+        ) | (u32::from(pipeline.state.logic_op.is_some()) << 1),
     );
-    push_dword(commands, 0);
+    push_dword(commands, pipeline.state.logic_op.map_or(0, ir_logic_op));
     push_dword(
         commands,
         ir_blend_target(pipeline.state.blend, pipeline.state.color_write_mask),
@@ -5270,8 +5304,24 @@ fn push_ir_pipeline(commands: &mut Vec<u8>, pipeline: &IrPipeline) {
     push_dword(
         commands,
         ir_rasterizer_flags(pipeline.state.cull_mode, pipeline.state.front_face)
+            & if pipeline.state.depth_clamp {
+                !VIRGL_RASTERIZER_DEPTH_CLIP
+            } else {
+                u32::MAX
+            }
+            | match pipeline.state.polygon_mode {
+                // PIPE_POLYGON_MODE_* for the front and back faces.
+                crate::ir::PolygonMode::Fill => 0,
+                crate::ir::PolygonMode::Line => 1 << 10 | 1 << 12,
+                crate::ir::PolygonMode::Point => 2 << 10 | 2 << 12,
+            }
             | if pipeline.state.depth_bias.map(f32::from_bits) != [0.0; 2] {
-                1 << 20
+                // Offset lines, points and filled triangles alike.
+                match pipeline.state.polygon_mode {
+                    crate::ir::PolygonMode::Fill => 1 << 20,
+                    crate::ir::PolygonMode::Line => 1 << 18,
+                    crate::ir::PolygonMode::Point => 1 << 19,
+                }
             } else {
                 0
             },
@@ -5339,15 +5389,14 @@ fn push_ir_sampler(commands: &mut Vec<u8>, sampler: &IrSampler) {
                 crate::ir::CompareFunction::NotEqual => 5,
                 crate::ir::CompareFunction::GreaterEqual => 6,
                 crate::ir::CompareFunction::Always => 7,
-            }) << 16),
+            }) << 16)
+            | (u32::from(state.seamless_cube) << 19),
     );
-    push_float(commands, 0.0);
+    push_float(commands, state.lod_bias);
     push_float(commands, state.min_lod);
     push_float(commands, state.max_lod);
-    // The portable ClampToBorder mode means transparent black. VirGL's
-    // four border-color words are the IEEE float/integer zero components.
-    for _ in 0..4 {
-        push_dword(commands, 0);
+    for component in state.border_color {
+        push_dword(commands, component);
     }
 }
 
@@ -5774,6 +5823,34 @@ fn ir_blend_factor(factor: IrBlendFactor) -> u32 {
         IrBlendFactor::OneMinusSourceColor => PIPE_BLENDFACTOR_INV_SRC_COLOR,
         IrBlendFactor::DestinationColor => PIPE_BLENDFACTOR_DST_COLOR,
         IrBlendFactor::OneMinusDestinationColor => PIPE_BLENDFACTOR_INV_DST_COLOR,
+        IrBlendFactor::Constant => PIPE_BLENDFACTOR_CONST_COLOR,
+        IrBlendFactor::OneMinusConstant => PIPE_BLENDFACTOR_INV_CONST_COLOR,
+        IrBlendFactor::ConstantAlpha => PIPE_BLENDFACTOR_CONST_ALPHA,
+        IrBlendFactor::OneMinusConstantAlpha => PIPE_BLENDFACTOR_INV_CONST_ALPHA,
+        IrBlendFactor::SourceAlphaSaturated => PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE,
+    }
+}
+
+fn ir_logic_op(operation: crate::ir::LogicOp) -> u32 {
+    // PIPE_LOGICOP_* encodes the truth table, unlike the portable order.
+    use crate::ir::LogicOp;
+    match operation {
+        LogicOp::Clear => 0,
+        LogicOp::Nor => 1,
+        LogicOp::AndInverted => 2,
+        LogicOp::CopyInverted => 3,
+        LogicOp::AndReverse => 4,
+        LogicOp::Invert => 5,
+        LogicOp::Xor => 6,
+        LogicOp::Nand => 7,
+        LogicOp::And => 8,
+        LogicOp::Equivalent => 9,
+        LogicOp::NoOp => 10,
+        LogicOp::OrInverted => 11,
+        LogicOp::Copy => 12,
+        LogicOp::OrReverse => 13,
+        LogicOp::Or => 14,
+        LogicOp::Set => 15,
     }
 }
 
@@ -6025,6 +6102,7 @@ fn push_draw_topology_parameters(
         base_vertex,
         topology,
         1,
+        None,
     )
 }
 
@@ -6037,26 +6115,25 @@ fn push_instanced_draw_parameters(
     base_vertex: i32,
     topology: crate::ir::PrimitiveTopology,
     instance_count: u32,
+    restart_index: Option<u32>,
 ) -> HandleResult<()> {
     if instance_count == 0 {
         return Err(HandleError::InvalidParameter);
     }
     let start_vertex = u32::try_from(start_vertex).map_err(|_| HandleError::InvalidParameter)?;
     let vertex_count = u32::try_from(vertex_count).map_err(|_| HandleError::InvalidParameter)?;
+    if vertex_count == 0
+        || restart_index.is_none() && topology.whole_primitives(vertex_count) != vertex_count
+    {
+        return Err(HandleError::InvalidParameter);
+    }
     let primitive = match topology {
-        crate::ir::PrimitiveTopology::TriangleList if vertex_count > 0 && vertex_count % 3 == 0 => {
-            PIPE_PRIM_TRIANGLES
-        }
-        crate::ir::PrimitiveTopology::TriangleStrip if vertex_count >= 3 => {
-            PIPE_PRIM_TRIANGLE_STRIP
-        }
-        crate::ir::PrimitiveTopology::TriangleFan if vertex_count >= 3 => PIPE_PRIM_TRIANGLE_FAN,
-        crate::ir::PrimitiveTopology::LineList if vertex_count > 0 && vertex_count % 2 == 0 => {
-            PIPE_PRIM_LINES
-        }
-        crate::ir::PrimitiveTopology::LineStrip if vertex_count >= 2 => PIPE_PRIM_LINE_STRIP,
-        crate::ir::PrimitiveTopology::PointList if vertex_count > 0 => 0, // PIPE_PRIM_POINTS
-        _ => return Err(HandleError::InvalidParameter),
+        crate::ir::PrimitiveTopology::TriangleList => PIPE_PRIM_TRIANGLES,
+        crate::ir::PrimitiveTopology::TriangleStrip => PIPE_PRIM_TRIANGLE_STRIP,
+        crate::ir::PrimitiveTopology::TriangleFan => PIPE_PRIM_TRIANGLE_FAN,
+        crate::ir::PrimitiveTopology::LineList => PIPE_PRIM_LINES,
+        crate::ir::PrimitiveTopology::LineStrip => PIPE_PRIM_LINE_STRIP,
+        crate::ir::PrimitiveTopology::PointList => 0, // PIPE_PRIM_POINTS
     };
     // Base instance remains in the shader constant bank on this backend.
     push_words(
@@ -6070,8 +6147,8 @@ fn push_instanced_draw_parameters(
             instance_count,
             base_vertex as u32,
             0,
-            0,
-            0,
+            u32::from(restart_index.is_some()),
+            restart_index.unwrap_or(0),
             0,
             u32::MAX,
             0,
@@ -6272,6 +6349,7 @@ mod tests {
             )
             .unwrap(),
             vertex_buffers: Vec::new(),
+            primitive_restart: false,
             topology: crate::ir::PrimitiveTopology::TriangleList,
         });
         let pipeline = IrNativeProgrammablePipeline {
@@ -6293,6 +6371,9 @@ mod tests {
             initialized: Cell::new(false),
             state: IrPipelineState {
                 depth_bias: [0; 2],
+                depth_clamp: false,
+                polygon_mode: crate::ir::PolygonMode::Fill,
+                logic_op: None,
                 slot: 17 + IR_PROGRAMMABLE_PIPELINE_OFFSET,
                 fragment: IrFragmentProgram::Solid,
                 blend: IrBlendState {
@@ -6638,6 +6719,9 @@ mod tests {
                 max_lod: 1000.0,
                 compare: None,
                 anisotropy: 1,
+                lod_bias: 0.0,
+                border_color: [0; 4],
+                seamless_cube: true,
             },
         };
         let mut bytes = Vec::new();
@@ -7598,6 +7682,9 @@ mod tests {
             dsa_handle: None,
             state: IrPipelineState {
                 depth_bias: [0; 2],
+                depth_clamp: false,
+                polygon_mode: crate::ir::PolygonMode::Fill,
+                logic_op: None,
                 slot: 0,
                 fragment: IrFragmentProgram::Solid,
                 blend,
@@ -7861,6 +7948,7 @@ mod tests {
             -1,
             crate::ir::PrimitiveTopology::TriangleList,
             17,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -7877,6 +7965,7 @@ mod tests {
                 0,
                 crate::ir::PrimitiveTopology::TriangleList,
                 0,
+                None,
             ),
             Err(HandleError::InvalidParameter)
         );

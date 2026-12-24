@@ -416,6 +416,8 @@ pub enum Command<'r, 'data> {
     SetDrawIndex(u32),
     /// Set or reset the scissor for subsequent draws.
     SetScissor(Option<PixelRect>),
+    /// Set the RGBA value read by the constant blend factors.
+    SetBlendConstant([f32; 4]),
     /// Set the viewport for subsequent draws.
     SetViewport(Viewport),
     /// Update aligned bytes for declared programmable shader stages.
@@ -739,8 +741,16 @@ impl<'r, 'data> CommandEncoder<'r, 'data> {
         {
             return Err(Error::InvalidValue);
         }
-        self.check_texture_mip_access(source, 0, TextureAccess::CopySource)?;
-        self.check_texture_mip_access(destination, 0, TextureAccess::CopyDestination)?;
+        if self.resources.same_texture(source, destination)? {
+            // One announced access cannot describe both roles of a self-copy.
+            self.check_texture_mip_access(source, 0, TextureAccess::CopySource)
+                .or_else(|_| {
+                    self.check_texture_mip_access(source, 0, TextureAccess::CopyDestination)
+                })?;
+        } else {
+            self.check_texture_mip_access(source, 0, TextureAccess::CopySource)?;
+            self.check_texture_mip_access(destination, 0, TextureAccess::CopyDestination)?;
+        }
         self.push(Command::CopyTextureToTexture {
             source,
             source_rect,
@@ -819,6 +829,7 @@ impl<'r, 'data> CommandEncoder<'r, 'data> {
             uniforms: None,
             scissor: None,
             viewport: None,
+            blend_constant: None,
         })
     }
 
@@ -969,6 +980,7 @@ pub struct RenderPassEncoder<'encoder, 'r, 'data> {
     uniforms: Option<DrawUniforms>,
     scissor: Option<Option<PixelRect>>,
     viewport: Option<Viewport>,
+    blend_constant: Option<[f32; 4]>,
 }
 
 impl<'encoder, 'r, 'data> RenderPassEncoder<'encoder, 'r, 'data> {
@@ -1217,12 +1229,25 @@ impl<'encoder, 'r, 'data> RenderPassEncoder<'encoder, 'r, 'data> {
         Ok(())
     }
 
-    /// Set a viewport wholly within the color attachment.
-    pub fn set_viewport(&mut self, viewport: Viewport) -> Result<()> {
-        let target = self.encoder.resources.texture(self.target)?.extent();
-        if !viewport.is_within(target) {
-            return Err(Error::OutOfBounds);
+    /// Set the finite RGBA value read by the constant blend factors. It is zero
+    /// at the start of a pass.
+    pub fn set_blend_constant(&mut self, color: [f32; 4]) -> Result<()> {
+        if color.iter().any(|component| !component.is_finite()) {
+            return Err(Error::InvalidValue);
         }
+        if self
+            .blend_constant
+            .is_some_and(|current| current.map(f32::to_bits) == color.map(f32::to_bits))
+        {
+            return Ok(());
+        }
+        self.encoder.push(Command::SetBlendConstant(color))?;
+        self.blend_constant = Some(color);
+        Ok(())
+    }
+
+    /// Set the viewport, which may extend past the color attachment.
+    pub fn set_viewport(&mut self, viewport: Viewport) -> Result<()> {
         if self.viewport.is_some_and(|current| {
             current.components().map(f32::to_bits) == viewport.components().map(f32::to_bits)
         }) {

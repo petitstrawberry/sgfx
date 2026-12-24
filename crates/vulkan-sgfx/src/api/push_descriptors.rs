@@ -562,6 +562,8 @@ mod tests {
             queue_sender: mpsc::sync_channel(4096).0,
             queue_thread: Mutex::new(None),
             timeline_enabled: false,
+            #[cfg(all(target_os = "linux", feature = "scarlet-wsi"))]
+            egl_presentation: false,
             synchronization2_enabled: false,
             dynamic_rendering_enabled: false,
             host_query_reset_enabled: false,

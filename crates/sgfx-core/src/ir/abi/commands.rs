@@ -132,7 +132,7 @@ fn scan_compute(words: &[u64], count: usize) -> Result<bool> {
         let header = reader.word()?;
         let length = (header >> 32) as usize;
         let opcode = header as u32;
-        if length == 0 || length > MAX_WORDS || !(1..=29).contains(&opcode) {
+        if length == 0 || length > MAX_WORDS || !(1..=30).contains(&opcode) {
             return Err(Error::InvalidDescriptor);
         }
         reader.take(length - 1)?;
@@ -474,6 +474,12 @@ fn encode(c: Command<'_, '_>, w: &mut Vec<u64>) {
             v.put(w);
             25
         }
+        Command::SetBlendConstant(v) => {
+            for component in v {
+                component.put(w);
+            }
+            30
+        }
         Command::SetPushConstants {
             stages,
             offset,
@@ -565,6 +571,14 @@ unsafe fn decode_into<'r, 'data>(
         }
         25 => {
             out.write(Command::SetViewport(r.value(t)?));
+        }
+        30 => {
+            out.write(Command::SetBlendConstant([
+                r.value(t)?,
+                r.value(t)?,
+                r.value(t)?,
+                r.value(t)?,
+            ]));
         }
         27 => {
             out.write(Command::DrawInstanced {

@@ -1818,6 +1818,7 @@ struct ActivePass<'r> {
     uniforms: Option<DrawUniforms>,
     scissor: Option<ir::PixelRect>,
     viewport: Option<ir::Viewport>,
+    blend_constant: [f32; 4],
     push_constants: GraphicsPushConstants,
 }
 
@@ -2799,6 +2800,7 @@ impl<'plan> ExecutionPlan<'plan> {
                         uniforms: None,
                         scissor: None,
                         viewport: None,
+                        blend_constant: [0.0; 4],
                     });
                 }
                 Command::EndRenderPass => {
@@ -2950,18 +2952,11 @@ impl<'plan> ExecutionPlan<'plan> {
                     }
                     pass.scissor = *value;
                 }
+                Command::SetBlendConstant(value) => {
+                    active_pass_mut(&mut active)?.blend_constant = *value;
+                }
                 Command::SetViewport(value) => {
                     let pass = active_pass_mut(&mut active)?;
-                    let extent = table.texture(pass.attachment)?.extent();
-                    if !value.is_within(extent) {
-                        #[cfg(feature = "std")]
-                        if std::env::var_os("SGFX_VULKAN_TRACE").is_some() {
-                            eprintln!(
-                                "[SGFX VirGL] viewport out of bounds: viewport={value:?} extent={extent:?}"
-                            );
-                        }
-                        return Err(ir::Error::OutOfBounds.into());
-                    }
                     pass.viewport = Some(*value);
                 }
                 Command::DrawInstanced {
@@ -3531,6 +3526,7 @@ fn append_draw(pass: &mut ActivePass<'_>, draw: DecodedDraw) -> Result<(), IrSub
         uniforms: draw.uniforms,
         scissor: draw.scissor,
         viewport: pass.viewport.map(ir::Viewport::components),
+        blend_constant: None,
     });
     Ok(())
 }
@@ -3981,6 +3977,9 @@ fn pipeline_info(
     Ok(PipelineInfo {
         state: IrPipelineState {
             depth_bias: raster.depth_bias().map(f32::to_bits),
+            depth_clamp: false,
+            polygon_mode: crate::ir::PolygonMode::Fill,
+            logic_op: None,
             slot: reference.slot(),
             fragment: fragment_program(fragment),
             blend,
@@ -4067,6 +4066,9 @@ fn sampler_state(descriptor: SamplerDesc, slot: usize) -> IrSamplerState {
         max_lod: descriptor.max_lod(),
         compare: descriptor.compare(),
         anisotropy: descriptor.anisotropy(),
+        lod_bias: descriptor.lod_bias(),
+        border_color: descriptor.border_color(),
+        seamless_cube: descriptor.seamless_cube(),
         min_filter: match descriptor.min_filter() {
             FilterMode::Nearest => IrFilterMode::Nearest,
             FilterMode::Linear => IrFilterMode::Linear,
@@ -4509,7 +4511,8 @@ fn color_target_blend(target: ir::ColorTargetState) -> (driver::IrBlendState, u8
         // as BGRA transport emulation. Do not write nonexistent channels.
         let factor = |factor| match factor {
             driver::IrBlendFactor::DestinationAlpha => driver::IrBlendFactor::One,
-            driver::IrBlendFactor::OneMinusDestinationAlpha => driver::IrBlendFactor::Zero,
+            driver::IrBlendFactor::OneMinusDestinationAlpha
+            | driver::IrBlendFactor::SourceAlphaSaturated => driver::IrBlendFactor::Zero,
             other => other,
         };
         blend.color.source_factor = factor(blend.color.source_factor);
@@ -4543,6 +4546,11 @@ fn blend_component(component: BlendComponent) -> IrBlendComponent {
             BlendFactor::OneMinusSourceColor => IrBlendFactor::OneMinusSourceColor,
             BlendFactor::DestinationColor => IrBlendFactor::DestinationColor,
             BlendFactor::OneMinusDestinationColor => IrBlendFactor::OneMinusDestinationColor,
+            BlendFactor::Constant => IrBlendFactor::Constant,
+            BlendFactor::OneMinusConstant => IrBlendFactor::OneMinusConstant,
+            BlendFactor::ConstantAlpha => IrBlendFactor::ConstantAlpha,
+            BlendFactor::OneMinusConstantAlpha => IrBlendFactor::OneMinusConstantAlpha,
+            BlendFactor::SourceAlphaSaturated => IrBlendFactor::SourceAlphaSaturated,
         },
         destination_factor: match component.destination_factor() {
             BlendFactor::Zero => IrBlendFactor::Zero,
@@ -4555,6 +4563,11 @@ fn blend_component(component: BlendComponent) -> IrBlendComponent {
             BlendFactor::OneMinusSourceColor => IrBlendFactor::OneMinusSourceColor,
             BlendFactor::DestinationColor => IrBlendFactor::DestinationColor,
             BlendFactor::OneMinusDestinationColor => IrBlendFactor::OneMinusDestinationColor,
+            BlendFactor::Constant => IrBlendFactor::Constant,
+            BlendFactor::OneMinusConstant => IrBlendFactor::OneMinusConstant,
+            BlendFactor::ConstantAlpha => IrBlendFactor::ConstantAlpha,
+            BlendFactor::OneMinusConstantAlpha => IrBlendFactor::OneMinusConstantAlpha,
+            BlendFactor::SourceAlphaSaturated => IrBlendFactor::SourceAlphaSaturated,
         },
         operation: match component.operation() {
             BlendOp::Add => IrBlendOp::Add,
@@ -4672,7 +4685,8 @@ mod tests {
                     buffer,
                     0..words * 4,
                     IndexFormat::Uint32,
-                    0
+                    0,
+                    false
                 )
                 .unwrap(),
                 words as u32 - 1
@@ -4689,7 +4703,8 @@ mod tests {
                 buffer,
                 0..1027 * 4,
                 IndexFormat::Uint32,
-                -1
+                -1,
+                false
             ),
             Err(IrSubmitError::InvalidIr(ir::Error::OutOfBounds))
         ));
@@ -4727,7 +4742,8 @@ mod tests {
                     buffer,
                     start * 4..last * 4,
                     IndexFormat::Uint32,
-                    1
+                    1,
+                    false
                 )
                 .unwrap(),
                 4
@@ -4743,7 +4759,8 @@ mod tests {
                 buffer,
                 start * 4..(end + 1) * 4,
                 IndexFormat::Uint32,
-                1
+                1,
+                false
             ),
             Err(IrSubmitError::InvalidIr(ir::Error::OutOfBounds))
         ));
@@ -4755,7 +4772,8 @@ mod tests {
                 buffer,
                 0..usize::MAX,
                 IndexFormat::Uint32,
-                0
+                0,
+                false
             ),
             Err(IrSubmitError::InvalidVertexData)
         ));
@@ -4766,7 +4784,8 @@ mod tests {
                 buffer,
                 1..1,
                 IndexFormat::Uint16,
-                i32::MIN
+                i32::MIN,
+                false
             )
             .unwrap(),
             0
@@ -4803,7 +4822,8 @@ mod tests {
                     buffer,
                     3..3 + count * 2,
                     IndexFormat::Uint16,
-                    -1
+                    -1,
+                    false
                 )
                 .unwrap(),
                 1
@@ -4828,7 +4848,8 @@ mod tests {
                         buffer,
                         0..end,
                         format,
-                        0
+                        0,
+                        false
                     )
                     .unwrap(),
                     expected
@@ -4863,6 +4884,7 @@ mod tests {
                 0..count * 4,
                 IndexFormat::Uint32,
                 0,
+                false,
             )
             .unwrap()
         };
@@ -4915,6 +4937,7 @@ mod tests {
                 0..16,
                 IndexFormat::Uint32,
                 0,
+                false,
             )
             .unwrap()
         };
@@ -4974,7 +4997,7 @@ mod tests {
             };
             let maximum = |range, format, base| {
                 programmable::cached_index_maximum(
-                    &resources, &pending, buffer, range, format, base,
+                    &resources, &pending, buffer, range, format, base, false,
                 )
             };
             assert_eq!(maximum(0..4, IndexFormat::Uint16, 0).unwrap(), 2);
@@ -5021,7 +5044,8 @@ mod tests {
                 buffer,
                 0..4,
                 IndexFormat::Uint16,
-                0
+                0,
+                false
             )
             .unwrap(),
             9
@@ -5038,7 +5062,8 @@ mod tests {
                 buffer,
                 0..4,
                 IndexFormat::Uint16,
-                0
+                0,
+                false
             ),
             Err(IrSubmitError::InvalidVertexData)
         ));
@@ -7053,6 +7078,9 @@ mod tests {
             vertex_buffer: None,
             pipeline: IrPipelineState {
                 depth_bias: [0; 2],
+                depth_clamp: false,
+                polygon_mode: crate::ir::PolygonMode::Fill,
+                logic_op: None,
                 slot: 0,
                 fragment: IrFragmentProgram::VertexColor,
                 blend: IrBlendState {
@@ -7078,6 +7106,7 @@ mod tests {
                 height: 64,
             },
             viewport: None,
+            blend_constant: None,
         }
     }
 
@@ -7325,6 +7354,7 @@ mod tests {
                 .unwrap(),
             ],
             topology: PrimitiveTopology::TriangleList,
+            primitive_restart: false,
         })
     }
 

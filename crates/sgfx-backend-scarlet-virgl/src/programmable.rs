@@ -34,6 +34,7 @@ pub(super) fn cached_index_maximum<R: PlanResourceAccess + ?Sized>(
     range: core::ops::Range<usize>,
     format: IndexFormat,
     base_vertex: i32,
+    restart: bool,
 ) -> Result<u32, IrSubmitError> {
     let length = pending
         .plan
@@ -49,12 +50,14 @@ pub(super) fn cached_index_maximum<R: PlanResourceAccess + ?Sized>(
         start: range.start,
         end: range.end,
         format,
+        restart,
     };
     struct Reader<'a, 'data, R: ?Sized> {
         resources: &'a R,
         pending: &'a PendingBuffers<'data>,
         buffer: BufferRef<'a>,
         format: IndexFormat,
+        restart: bool,
     }
     impl<R: PlanResourceAccess + ?Sized> IndexReader for Reader<'_, '_, R> {
         type Error = IrSubmitError;
@@ -72,6 +75,7 @@ pub(super) fn cached_index_maximum<R: PlanResourceAccess + ?Sized>(
             Ok(sgfx_core::backend::support::indices::raw_index_bounds(
                 bytes.as_ref(),
                 self.format,
+                self.restart,
             )?)
         }
         #[cfg(test)]
@@ -91,6 +95,7 @@ pub(super) fn cached_index_maximum<R: PlanResourceAccess + ?Sized>(
             pending,
             buffer,
             format,
+            restart,
         },
     )?;
     Ok(maximum_with_base(bounds, base_vertex)?)
@@ -599,6 +604,7 @@ fn compile_pipeline(
         vertex,
         fragment,
         vertex_buffers: pipeline.vertex_buffers().to_vec(),
+        primitive_restart: pipeline.primitive_restart(),
     });
     Ok(compiled)
 }
@@ -1254,6 +1260,7 @@ pub(super) fn decode_draw(
                 ..usize::try_from(end).map_err(|_| ir::Error::Overflow)?,
             format,
             base_vertex,
+            pipeline.primitive_restart(),
         )?;
         Some(driver::IrIndexBufferBinding {
             buffer: buffer_spec(resources, pending, buffer)?,
@@ -1339,6 +1346,9 @@ pub(super) fn decode_draw(
         vertex_buffer,
         pipeline: IrPipelineState {
             depth_bias: raster.depth_bias().map(f32::to_bits),
+            depth_clamp: raster.depth_clamp(),
+            polygon_mode: raster.polygon_mode(),
+            logic_op: pipeline.logic_op(),
             slot: reference.slot() + crate::virgl::IR_PROGRAMMABLE_PIPELINE_OFFSET,
             fragment: IrFragmentProgram::Solid,
             blend: color_target_blend(pipeline.color_targets().next().unwrap()).0,
@@ -1375,6 +1385,10 @@ pub(super) fn decode_draw(
         },
         scissor: pass_scissor(pass),
         viewport: pass.viewport.map(ir::Viewport::components),
+        blend_constant: pipeline
+            .color_targets()
+            .any(|target| target.blend().uses_constant())
+            .then(|| pass.blend_constant.map(f32::to_bits)),
     })
 }
 
