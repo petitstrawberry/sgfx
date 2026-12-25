@@ -95,8 +95,8 @@ The flake builds SGFX for Scarlet images with the Scarlet toolchain:
 
 | Package | Contents |
 | --- | --- |
-| `scarlet-aarch64`, `scarlet-riscv64` | The native runtime as `platforms/scarlet` stages it: `lib/sgfx/libsgfx_scarlet_virgl.so`, its loader configuration and the license |
-| `scarlet-aarch64-vulkan` | The Vulkan driver, `lib/libvulkan_sgfx.so` |
+| `scarlet-aarch64`, `scarlet-riscv64`, `scarlet-x86_64` | The native runtime as `platforms/scarlet` stages it: `lib/sgfx/libsgfx_scarlet_virgl.so`, its loader configuration and the license |
+| `scarlet-aarch64-vulkan`, `scarlet-riscv64-vulkan`, `scarlet-x86_64-vulkan` | The Vulkan driver, `lib/libvulkan_sgfx.so` |
 
 ```bash
 nix build .#scarlet-aarch64
@@ -136,12 +136,13 @@ For the additional upstream check, use a separate target directory:
 CARGO_TARGET_DIR=target/upstream-host rustup run nightly-2025-12-31 cargo test --locked -p sgfx-core -p sgfx-codegen-virgl -p sgfx-backend-wgpu -p sgfx
 ```
 
-Scarlet provides `std` for both of its userspace targets. With the Scarlet
+Scarlet provides `std` for its userspace targets. With the Scarlet
 Rust toolchain active, check the facade and its selected dependencies with:
 
 ```bash
 cargo check --locked -p sgfx --target riscv64gc-unknown-scarlet
 cargo check --locked -p sgfx --target aarch64-unknown-scarlet
+cargo check --locked -p sgfx --target x86_64-unknown-scarlet
 ```
 
 The `legacy-scarlet-std` feature is retained only for the older no_std

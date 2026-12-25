@@ -50,7 +50,7 @@ mod tests {
     fn linux_native_api_uses_dynamic_drivers() {
         let linux = Policy::for_target("linux", "aarch64", "64", true, true);
         assert!(linux.dynamic && linux.dynamic_virgl);
-        for arch in ["aarch64", "riscv64"] {
+        for arch in ["aarch64", "riscv64", "x86_64"] {
             let native = Policy::for_target("scarlet", arch, "64", true, false);
             assert!(native.dynamic && native.dynamic_virgl);
         }
