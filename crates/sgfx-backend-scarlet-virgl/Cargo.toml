@@ -18,7 +18,7 @@ scarlet-os = { git = "https://github.com/petitstrawberry/Scarlet", rev = "b0527a
 scarlet-std = { git = "https://github.com/petitstrawberry/Scarlet", rev = "b0527aaccc1a08e2e9a7899a5f9302628de9c29a", optional = true }
 gpu-raw = { git = "https://github.com/petitstrawberry/Scarlet", rev = "b0527aaccc1a08e2e9a7899a5f9302628de9c29a", default-features = false }
 sgfx-codegen-virgl = { path = "../sgfx-codegen-virgl" }
-sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "39c77bf34041773f824ccbbf133f504b4251b768", default-features = false }
+sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "0ba12371440229ce467ba32c35b3f4b15c2437ee", default-features = false }
 
 [lib]
 name = "sgfx_backend_scarlet_virgl"
