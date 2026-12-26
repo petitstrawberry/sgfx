@@ -456,6 +456,8 @@ impl ResourceTable {
             &mut self.programmable_pipelines.borrow_mut(),
             &self.free_programmable_pipeline,
         );
+        // The mirror can itself be the source of another mirror.
+        self.abi_changed();
         Ok((source, revision))
     }
 
@@ -709,6 +711,35 @@ mod capacity_tests {
     }
 
     #[test]
+    fn a_mirror_passes_later_definitions_on_to_its_own_mirror() {
+        let (table, mirror, nested) = (
+            ResourceTable::new(),
+            ResourceTable::new(),
+            ResourceTable::new(),
+        );
+        let define = |width| {
+            let extent = Extent2D::new(width, 1).unwrap();
+            let desc =
+                TextureDesc::new(TextureFormat::Bgra8Unorm, extent, TextureUsage::SAMPLED).unwrap();
+            table.define_texture(desc).unwrap();
+        };
+        let mut revision = mirror.abi_revision();
+        for slot in 0..2 {
+            define(slot + 1);
+            mirror
+                .sync_abi_snapshot(&table.abi_snapshot().unwrap())
+                .unwrap();
+            assert!(mirror.abi_revision() > revision);
+            revision = mirror.abi_revision();
+            nested
+                .sync_abi_snapshot(&mirror.abi_snapshot().unwrap())
+                .unwrap();
+            let texture = nested.abi_texture(slot).unwrap();
+            assert_eq!(nested.texture(texture).unwrap().extent().width(), slot + 1);
+        }
+    }
+
+    #[test]
     fn producer_program_rows_preserve_wire_bytes_and_invalidate_on_slot_reactivation() {
         fn programs(
             table: &ResourceTable,
@@ -756,6 +787,7 @@ mod capacity_tests {
             let snapshot = table.abi_snapshot().unwrap();
             assert_eq!(&*snapshot, uncached_snapshot(&table));
             mirror.sync_abi_snapshot(&snapshot).unwrap();
+            assert_eq!(&*mirror.abi_snapshot().unwrap(), uncached_snapshot(&mirror));
             let cache = table.abi.encoded_programs.borrow();
             for rows in [&cache.shaders, &cache.compute, &cache.render] {
                 assert_eq!(rows.rows.len(), 1);

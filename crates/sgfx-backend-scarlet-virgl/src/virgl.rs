@@ -1123,7 +1123,7 @@ impl Context {
             || texture.slot >= resources.textures.len()
             || texture.width != image.width
             || texture.height != image.height
-            || !texture.render_attachment
+            || !(texture.render_attachment || texture.sampled)
         {
             return Err(HandleError::InvalidParameter);
         }

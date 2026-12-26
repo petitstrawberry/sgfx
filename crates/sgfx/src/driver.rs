@@ -986,7 +986,8 @@ impl Resources {
         }
     }
 
-    /// Map a logical render target to a device-local shareable image.
+    /// Map a logical render target or sampled texture to a device-local
+    /// shareable image.
     #[cfg(any(
         sgfx_dynamic,
         all(target_os = "macos", feature = "backend-wgpu"),
