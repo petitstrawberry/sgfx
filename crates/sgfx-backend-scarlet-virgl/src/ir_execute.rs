@@ -368,7 +368,7 @@ impl IrResources {
         Ok(())
     }
 
-    /// Map a logical render target to a physical image.
+    /// Map a logical render target or sampled texture to a physical image.
     ///
     /// # Arguments
     ///
@@ -391,15 +391,7 @@ impl IrResources {
                 UnsupportedIrFeature::TargetFormat,
             ));
         }
-        let required_usage = TextureUsage::RENDER_ATTACHMENT;
-        let allowed_usage = required_usage
-            | TextureUsage::PRESENT
-            | TextureUsage::SAMPLED
-            | TextureUsage::COPY_SRC
-            | TextureUsage::COPY_DST;
-        if !descriptor.usage().contains(required_usage)
-            || !allowed_usage.contains(descriptor.usage())
-        {
+        if !mappable_image_usage(descriptor.usage()) {
             return Err(IrSubmitError::Unsupported(
                 UnsupportedIrFeature::TargetUsage,
             ));
@@ -2425,6 +2417,19 @@ impl Queue {
     }
 }
 
+/// A mapped image is drawn to or sampled; presentation needs a render target.
+fn mappable_image_usage(usage: TextureUsage) -> bool {
+    let target = usage.contains(TextureUsage::RENDER_ATTACHMENT);
+    let allowed = TextureUsage::RENDER_ATTACHMENT
+        | TextureUsage::PRESENT
+        | TextureUsage::SAMPLED
+        | TextureUsage::COPY_SRC
+        | TextureUsage::COPY_DST;
+    allowed.contains(usage)
+        && (target
+            || usage.contains(TextureUsage::SAMPLED) && !usage.contains(TextureUsage::PRESENT))
+}
+
 fn register_mapped_images(
     context: &Context,
     resources: &mut IrResources,
@@ -2697,6 +2702,9 @@ impl<'plan> ExecutionPlan<'plan> {
                     }
                     let target = match resources.mapped_image(desc.target()) {
                         Ok(image) => {
+                            if !descriptor.usage().contains(TextureUsage::RENDER_ATTACHMENT) {
+                                return Err(IrSubmitError::InvalidIr(ir::Error::InvalidUsage));
+                            }
                             if !area_within_image(desc.area(), &image) {
                                 return Err(IrSubmitError::InvalidIr(ir::Error::OutOfBounds));
                             }
@@ -4661,6 +4669,23 @@ mod tests {
     struct TestPlanResources<'a> {
         table: &'a ResourceTable,
         shadows: &'a [BufferShadow],
+    }
+
+    #[test]
+    fn mapped_images_are_drawn_to_or_sampled() {
+        let copies = TextureUsage::COPY_SRC | TextureUsage::COPY_DST;
+        assert!(mappable_image_usage(TextureUsage::SAMPLED));
+        assert!(mappable_image_usage(TextureUsage::SAMPLED | copies));
+        assert!(mappable_image_usage(
+            TextureUsage::RENDER_ATTACHMENT | TextureUsage::PRESENT
+        ));
+        assert!(!mappable_image_usage(copies));
+        assert!(!mappable_image_usage(
+            TextureUsage::SAMPLED | TextureUsage::PRESENT
+        ));
+        assert!(!mappable_image_usage(
+            TextureUsage::SAMPLED | TextureUsage::STORAGE
+        ));
     }
 
     #[cfg(feature = "programmable")]
