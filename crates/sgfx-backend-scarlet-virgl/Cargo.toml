@@ -14,9 +14,9 @@ programmable = ["sgfx-codegen-virgl/programmable"]
 profile-submissions = ["std"]
 
 [dependencies]
-scarlet-os = { git = "https://github.com/petitstrawberry/Scarlet", rev = "af372a1a3ab81694e29fbba8a4090eb001737392", default-features = false, features = ["std"], optional = true }
-scarlet-std = { git = "https://github.com/petitstrawberry/Scarlet", rev = "af372a1a3ab81694e29fbba8a4090eb001737392", optional = true }
-gpu-raw = { git = "https://github.com/petitstrawberry/Scarlet", rev = "af372a1a3ab81694e29fbba8a4090eb001737392", default-features = false }
+scarlet-os = { git = "https://github.com/petitstrawberry/Scarlet", rev = "b0527aaccc1a08e2e9a7899a5f9302628de9c29a", default-features = false, features = ["std"], optional = true }
+scarlet-std = { git = "https://github.com/petitstrawberry/Scarlet", rev = "b0527aaccc1a08e2e9a7899a5f9302628de9c29a", optional = true }
+gpu-raw = { git = "https://github.com/petitstrawberry/Scarlet", rev = "b0527aaccc1a08e2e9a7899a5f9302628de9c29a", default-features = false }
 sgfx-codegen-virgl = { path = "../sgfx-codegen-virgl" }
 sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "39c77bf34041773f824ccbbf133f504b4251b768", default-features = false }
 

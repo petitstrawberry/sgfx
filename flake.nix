@@ -10,7 +10,7 @@
 
   inputs = {
     # The Scarlet toolchain and its Cargo builder.
-    scarlet-rust-nix.url = "github:petitstrawberry/scarlet-rust-nix/4fc8f51c28700bcdf99d3e6a9df8efe7345ccef7";
+    scarlet-rust-nix.url = "github:petitstrawberry/scarlet-rust-nix/2e7661dd631ff2bad8226f58624d3c85b698569a";
     # The toolchain's own package set, so its cached builds are reused.
     nixpkgs.follows = "scarlet-rust-nix/nixpkgs";
   };
@@ -27,6 +27,7 @@
       triples = {
         aarch64 = "aarch64-unknown-scarlet";
         riscv64 = "riscv64gc-unknown-scarlet";
+        x86_64 = "x86_64-unknown-scarlet";
       };
     in
     {
@@ -55,7 +56,7 @@
             inherit pkgs;
             name = "sgfx";
             lockFile = "${src}/Cargo.lock";
-            hash = "sha256-r7X0cAe9RLuhy43iwojMMP5TPnIIuHWqwYaDkzIJ4E0=";
+            hash = "sha256-5PQqwvyLzG8hk7tm3Si2jKxcgsW7qZbBYrLFgrR5BQg=";
           };
           build =
             arch: args:
@@ -93,8 +94,10 @@
         {
           scarlet-aarch64 = runtime "aarch64";
           scarlet-riscv64 = runtime "riscv64";
+          scarlet-x86_64 = runtime "x86_64";
           scarlet-aarch64-vulkan = vulkan "aarch64";
           scarlet-riscv64-vulkan = vulkan "riscv64";
+          scarlet-x86_64-vulkan = vulkan "x86_64";
         }
       );
     };

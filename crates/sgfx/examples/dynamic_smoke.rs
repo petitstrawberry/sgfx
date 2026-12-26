@@ -18,6 +18,8 @@ fn console(args: std::fmt::Arguments<'_>) {
                     core::arch::asm!("svc #0", in("x8") 16usize, inout("x0") byte as usize => _, options(nostack));
                     #[cfg(target_arch = "riscv64")]
                     core::arch::asm!("ecall", in("a7") 16usize, inout("a0") byte as usize => _, options(nostack));
+                    #[cfg(target_arch = "x86_64")]
+                    core::arch::asm!("syscall", inout("rax") 16usize => _, in("rdi") byte as usize, lateout("rcx") _, lateout("r11") _, options(nostack));
                 }
             }
             Ok(())

@@ -12,7 +12,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  SCARLET_TOOLCHAIN: github:petitstrawberry/scarlet-rust-nix/79f356924d1a93b55904c6b2733d0b3da5ce0de5#scarlet-rust-toolchain
+  SCARLET_TOOLCHAIN: github:petitstrawberry/scarlet-rust-nix/2e7661dd631ff2bad8226f58624d3c85b698569a#scarlet-rust-toolchain
 
 jobs:
   portable:
@@ -114,14 +114,14 @@ jobs:
           extra_nix_config: |
             accept-flake-config = true
       - name: Build the Scarlet artifacts
-        run: nix build --no-link -L .#scarlet-aarch64 .#scarlet-riscv64 .#scarlet-aarch64-vulkan
+        run: nix build --no-link -L .#scarlet-aarch64 .#scarlet-riscv64 .#scarlet-x86_64 .#scarlet-aarch64-vulkan .#scarlet-x86_64-vulkan
 
   scarlet:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        target: [riscv64gc-unknown-scarlet, aarch64-unknown-scarlet]
+        target: [riscv64gc-unknown-scarlet, aarch64-unknown-scarlet, x86_64-unknown-scarlet]
     env:
       CARGO_TARGET_DIR: target/scarlet-${{ matrix.target }}
     steps:
