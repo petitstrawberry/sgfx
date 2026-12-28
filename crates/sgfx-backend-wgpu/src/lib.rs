@@ -20,9 +20,11 @@ use sgfx_core::backend::{CommandSubmitter, SubmitError};
 
 mod blit;
 mod completion;
+mod draw_bindings;
 mod programmable;
 mod queries;
 mod readback;
+mod staging;
 mod vertex_input;
 pub use completion::Submission;
 
@@ -339,6 +341,7 @@ impl Context {
             mapped_images: Vec::new(),
             programmable: programmable::Cache::default(),
             blit: blit::Cache::default(),
+            draw_bindings: Default::default(),
         }
     }
 
@@ -434,6 +437,15 @@ impl MappedTargetSession {
     /// A backend-owned SGFX command executor.
     pub fn executor(&mut self) -> Executor<'_> {
         self.queue.executor(&mut self.resources)
+    }
+
+    /// Collect command buffers for one WGPU submission.
+    ///
+    /// # Returns
+    ///
+    /// An executor whose work reaches the queue with [`Batch::finish`].
+    pub fn batch(&mut self) -> Batch<'_> {
+        self.queue.batch(&mut self.resources)
     }
 
     /// Borrow the underlying WGPU device for platform presentation work.
@@ -857,6 +869,7 @@ pub struct Resources {
     mapped_images: Vec<(TextureId, Arc<GpuTexture>)>,
     programmable: programmable::Cache,
     blit: blit::Cache,
+    draw_bindings: draw_bindings::DrawBindings,
 }
 
 impl Resources {
@@ -873,8 +886,16 @@ impl Resources {
     /// Encoded commands retain their own strong resource references.
     pub fn release_texture(&mut self, id: TextureId) -> Result<()> {
         self.resources.texture_ref(id)?;
-        self.textures.retain(|(candidate, _)| *candidate != id);
-        self.mapped_images.retain(|(candidate, _)| *candidate != id);
+        for (_, texture) in self
+            .textures
+            .extract_if(.., |(candidate, _)| *candidate == id)
+            .chain(
+                self.mapped_images
+                    .extract_if(.., |(candidate, _)| *candidate == id),
+            )
+        {
+            self.draw_bindings.forget(&texture);
+        }
         self.programmable.groups.clear();
         Ok(())
     }
@@ -940,6 +961,7 @@ impl Resources {
             if Arc::ptr_eq(mapped, &image.gpu) {
                 return Ok(());
             }
+            self.draw_bindings.forget(mapped);
             *mapped = Arc::clone(&image.gpu);
         } else {
             self.mapped_images.push((texture, Arc::clone(&image.gpu)));
@@ -950,8 +972,12 @@ impl Resources {
 
     /// Remove a physical presentation mapping for a logical texture.
     pub fn unmap_image(&mut self, texture: TextureId) {
-        self.mapped_images
-            .retain(|(candidate, _)| *candidate != texture);
+        for (_, image) in self
+            .mapped_images
+            .extract_if(.., |(candidate, _)| *candidate == texture)
+        {
+            self.draw_bindings.forget(&image);
+        }
         self.programmable.groups.clear();
     }
 
@@ -1238,6 +1264,26 @@ impl Queue {
         }
     }
 
+    /// Collect command buffers for one WGPU submission.
+    ///
+    /// A frame that takes several command buffers costs a single queue
+    /// submission this way.
+    ///
+    /// # Arguments
+    ///
+    /// * `resources` - Persistent cache created by this queue's context.
+    ///
+    /// # Returns
+    ///
+    /// An executor whose work reaches the queue with [`Batch::finish`].
+    pub fn batch<'a>(&'a self, resources: &'a mut Resources) -> Batch<'a> {
+        Batch {
+            queue: self,
+            resources,
+            encoded: Vec::new(),
+        }
+    }
+
     /// Submit one validated SGFX command buffer.
     ///
     /// Upload bytes are copied to backend-owned staging buffers and encoded
@@ -1343,6 +1389,35 @@ impl Queue {
         commands: &CommandBuffer<'r, 'data>,
         marker: Option<&raw::Buffer>,
     ) -> Result<raw::SubmissionIndex> {
+        let encoded = self.encode(resources, commands, marker)?;
+        self.submit_encoded(resources, [encoded])
+    }
+
+    fn submit_encoded(
+        &self,
+        resources: &mut Resources,
+        encoded: impl IntoIterator<Item = raw::CommandBuffer>,
+    ) -> Result<raw::SubmissionIndex> {
+        let _scope_guard = self
+            .context
+            .device
+            .validation
+            .lock()
+            .map_err(|_| Error::InvalidState)?;
+        programmable::validated(self.context.raw_device(), || {
+            resources.draw_bindings.finish(self.context.raw_queue());
+            Ok(self.context.raw_queue().submit(encoded))
+        })
+    }
+
+    /// Encode without submitting. The uniforms of the draws stay behind in
+    /// `resources` until [`Self::submit_encoded`].
+    fn encode<'r, 'data>(
+        &self,
+        resources: &mut Resources,
+        commands: &CommandBuffer<'r, 'data>,
+        marker: Option<&raw::Buffer>,
+    ) -> Result<raw::CommandBuffer> {
         if !Arc::ptr_eq(
             &self.context.device.identity,
             &resources.context.device.identity,
@@ -1370,10 +1445,17 @@ impl Queue {
             .map_err(|_| Error::InvalidState)?;
         let encoded = programmable::validated(self.context.raw_device(), || {
             self.encode_commands(resources, commands, marker)
-        })?;
-        programmable::validated(self.context.raw_device(), || {
-            Ok(self.context.raw_queue().submit([encoded]))
-        })
+        });
+        if encoded.is_err() {
+            // What was cached may be invalid. Earlier draws of the submission
+            // still need their uniforms.
+            let _ = programmable::validated(self.context.raw_device(), || {
+                resources.draw_bindings.finish(self.context.raw_queue());
+                Ok(())
+            });
+            resources.draw_bindings = Default::default();
+        }
+        encoded
     }
 
     fn encode_commands<'r, 'data>(
@@ -1387,6 +1469,36 @@ impl Queue {
                 label: Some("sgfx wgpu command encoder"),
             },
         );
+        let draws = commands
+            .commands()
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command,
+                    Command::Draw { .. }
+                        | Command::DrawIndexed { .. }
+                        | Command::DrawInstanced { .. }
+                        | Command::DrawIndexedInstanced { .. }
+                )
+            })
+            .count();
+        resources
+            .draw_bindings
+            .reserve(self.context.raw_device(), self.context.raw_queue(), draws);
+        let mut staging = staging::Staging::new(commands.commands().iter().map(|command| {
+            match command {
+                Command::WriteBuffer { data, .. } => data.len() as u64,
+                Command::WriteTexture { texture, write } => resources
+                    .resources
+                    .texture(*texture)
+                    .ok()
+                    .and_then(|texture| texture_upload_layout(texture.format(), write).ok())
+                    .map_or(0, |(_, stride)| {
+                        u64::from(stride) * u64::from(write.destination().height())
+                    }),
+                _ => 0,
+            }
+        }));
         let mut index = 0;
         while index < commands.commands().len() {
             match commands.commands().get(index).ok_or(Error::InvalidState)? {
@@ -1404,10 +1516,14 @@ impl Queue {
                     }
                     let buffer = resources.buffer(*buffer)?;
                     if !data.is_empty() {
-                        let staging = create_staging_buffer(self.context.raw_device(), data)?;
+                        let (staging, start) = staging.write(
+                            self.context.raw_device(),
+                            data.len() as u64,
+                            |staged| staged[..data.len()].copy_from_slice(data),
+                        )?;
                         encoder.copy_buffer_to_buffer(
-                            &staging,
-                            0,
+                            staging,
+                            start,
                             &buffer.buffer,
                             *offset,
                             data.len() as u64,
@@ -1453,6 +1569,7 @@ impl Queue {
                     let texture_resource = resources.texture(*texture)?;
                     encode_texture_upload(
                         self.context.raw_device(),
+                        &mut staging,
                         &mut encoder,
                         &texture_resource,
                         *write,
@@ -1555,6 +1672,7 @@ impl Queue {
         if let Some(marker) = marker {
             encoder.clear_buffer(marker, 0, None);
         }
+        staging.finish();
         Ok(encoder.finish())
     }
 
@@ -1809,7 +1927,14 @@ impl Queue {
                     vertex_count,
                     first_vertex,
                 } => {
-                    self.encode_draw(&mut render_pass, &state, *vertex_count, *first_vertex, 0..1)?;
+                    self.encode_draw(
+                        &mut render_pass,
+                        &mut resources.draw_bindings,
+                        &state,
+                        *vertex_count,
+                        *first_vertex,
+                        0..1,
+                    )?;
                     self.assembly_query(
                         *vertex_count,
                         1,
@@ -1826,9 +1951,9 @@ impl Queue {
                 } => {
                     self.encode_indexed_draw(
                         &mut render_pass,
+                        &mut resources.draw_bindings,
                         &state,
-                        *index_count,
-                        *first_index,
+                        *first_index..*first_index + *index_count,
                         *base_vertex,
                         0..1,
                     )?;
@@ -1849,6 +1974,7 @@ impl Queue {
                 } => {
                     self.encode_draw(
                         &mut render_pass,
+                        &mut resources.draw_bindings,
                         &state,
                         *vertex_count,
                         *first_vertex,
@@ -1872,9 +1998,9 @@ impl Queue {
                 } => {
                     self.encode_indexed_draw(
                         &mut render_pass,
+                        &mut resources.draw_bindings,
                         &state,
-                        *index_count,
-                        *first_index,
+                        *first_index..*first_index + *index_count,
                         *base_vertex,
                         *first_instance..*first_instance + *instance_count,
                     )?;
@@ -1949,6 +2075,7 @@ impl Queue {
     fn encode_draw(
         &self,
         render_pass: &mut raw::RenderPass<'_>,
+        bindings: &mut draw_bindings::DrawBindings,
         state: &PassState,
         vertex_count: u32,
         first_vertex: u32,
@@ -1964,8 +2091,7 @@ impl Queue {
             .as_ref()
             .ok_or(Error::InvalidState)?;
         let uniforms = state.uniforms.ok_or(Error::InvalidState)?;
-        let bind_group = self.create_bind_group(pipeline, uniforms, state)?;
-        render_pass.set_bind_group(0, &bind_group, &[]);
+        self.set_draw_bindings(render_pass, bindings, pipeline, uniforms, state)?;
         render_pass.set_vertex_buffer(0, vertex_buffer.buffer.slice(*offset..));
         render_pass.draw(first_vertex..first_vertex + vertex_count, 0..1);
         Ok(())
@@ -1974,9 +2100,9 @@ impl Queue {
     fn encode_indexed_draw(
         &self,
         render_pass: &mut raw::RenderPass<'_>,
+        bindings: &mut draw_bindings::DrawBindings,
         state: &PassState,
-        index_count: u32,
-        first_index: u32,
+        indices: core::ops::Range<u32>,
         base_vertex: i32,
         instances: core::ops::Range<u32>,
     ) -> Result<()> {
@@ -1991,11 +2117,7 @@ impl Queue {
             let (buffer, offset, format) =
                 state.index_buffer.as_ref().ok_or(Error::InvalidState)?;
             render_pass.set_index_buffer(buffer.buffer.slice(*offset..), index_format(*format));
-            render_pass.draw_indexed(
-                first_index..first_index + index_count,
-                base_vertex,
-                instances,
-            );
+            render_pass.draw_indexed(indices, base_vertex, instances);
             return Ok(());
         }
         let pipeline = state.pipeline.as_ref().ok_or(Error::InvalidState)?;
@@ -2005,14 +2127,13 @@ impl Queue {
         let (index_buffer, index_offset, index_kind) =
             state.index_buffer.as_ref().ok_or(Error::InvalidState)?;
         let uniforms = state.uniforms.ok_or(Error::InvalidState)?;
-        let bind_group = self.create_bind_group(pipeline, uniforms, state)?;
-        render_pass.set_bind_group(0, &bind_group, &[]);
+        self.set_draw_bindings(render_pass, bindings, pipeline, uniforms, state)?;
         render_pass.set_vertex_buffer(0, vertex_buffer.buffer.slice(*vertex_offset..));
         render_pass.set_index_buffer(
             index_buffer.buffer.slice(*index_offset..),
             index_format(*index_kind),
         );
-        render_pass.draw_indexed(first_index..first_index + index_count, base_vertex, 0..1);
+        render_pass.draw_indexed(indices, base_vertex, 0..1);
         Ok(())
     }
 
@@ -2041,12 +2162,14 @@ impl Queue {
         Ok(())
     }
 
-    fn create_bind_group(
+    fn set_draw_bindings(
         &self,
+        render_pass: &mut raw::RenderPass<'_>,
+        bindings: &mut draw_bindings::DrawBindings,
         pipeline: &GpuPipeline,
         uniforms: DrawUniforms,
         state: &PassState,
-    ) -> Result<raw::BindGroup> {
+    ) -> Result<()> {
         let sampled = if pipeline.requires_texture {
             let texture = state.texture.as_ref().ok_or(Error::InvalidState)?;
             let sampler = state.sampler.as_ref().ok_or(Error::InvalidState)?;
@@ -2055,54 +2178,20 @@ impl Queue {
             {
                 return Err(Error::Unsupported(UnsupportedFeature::TextureFormat));
             }
-            Some((texture, sampler))
+            Some((Arc::clone(texture), Arc::clone(sampler)))
         } else {
             None
         };
-        let uniform_buffer =
-            self.context
-                .device
-                .raw_device()
-                .create_buffer(&raw::BufferDescriptor {
-                    label: Some("sgfx wgpu draw uniforms"),
-                    size: core::mem::size_of::<Uniforms>() as u64,
-                    usage: raw::BufferUsages::UNIFORM | raw::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-        let bytes = Uniforms::from(uniforms);
-        self.context.device.raw_queue().write_buffer(
-            &uniform_buffer,
-            0,
-            bytemuck::bytes_of(&bytes),
-        );
-        let mut entries = Vec::with_capacity(if pipeline.requires_texture { 3 } else { 1 });
-        entries.push(raw::BindGroupEntry {
-            binding: 0,
-            resource: raw::BindingResource::Buffer(raw::BufferBinding {
-                buffer: &uniform_buffer,
-                offset: 0,
-                size: None,
-            }),
-        });
-        if let Some((texture, sampler)) = sampled {
-            entries.push(raw::BindGroupEntry {
-                binding: 1,
-                resource: raw::BindingResource::TextureView(&texture.sampled_view),
-            });
-            entries.push(raw::BindGroupEntry {
-                binding: 2,
-                resource: raw::BindingResource::Sampler(sampler.as_ref()),
-            });
-        }
-        Ok(self
-            .context
-            .device
-            .raw_device()
-            .create_bind_group(&raw::BindGroupDescriptor {
-                label: Some("sgfx wgpu draw bind group"),
-                layout: &pipeline.bind_group_layout,
-                entries: &entries,
-            }))
+        let (group, offset) = bindings
+            .bind(
+                self.context.raw_device(),
+                &pipeline.bind_group_layout,
+                Uniforms::from(uniforms),
+                sampled,
+            )
+            .ok_or(Error::InvalidState)?;
+        render_pass.set_bind_group(0, group, &[offset]);
+        Ok(())
     }
 }
 
@@ -2117,6 +2206,53 @@ impl sgfx_core::backend::CommandExecutor for Executor<'_> {
 
     fn execute<'r, 'data>(&mut self, commands: &CommandBuffer<'r, 'data>) -> Result<()> {
         self.queue.submit(self.resources, commands)
+    }
+}
+
+/// Executor that encodes at once and submits everything together.
+///
+/// A command buffer that fails to encode leaves out only itself. The others
+/// are submitted in order by [`Self::finish`], or else when this is dropped.
+pub struct Batch<'a> {
+    queue: &'a Queue,
+    resources: &'a mut Resources,
+    encoded: Vec<raw::CommandBuffer>,
+}
+
+impl Batch<'_> {
+    /// Submit what was executed so far.
+    ///
+    /// # Returns
+    ///
+    /// Success after queue submission, or a backend error.
+    pub fn finish(mut self) -> Result<()> {
+        self.submit()
+    }
+
+    fn submit(&mut self) -> Result<()> {
+        if self.encoded.is_empty() {
+            return Ok(());
+        }
+        self.queue
+            .submit_encoded(self.resources, self.encoded.drain(..))
+            .map(|_| ())
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        let _ = self.submit();
+    }
+}
+
+impl sgfx_core::backend::CommandExecutor for Batch<'_> {
+    type Error = Error;
+
+    fn execute<'r, 'data>(&mut self, commands: &CommandBuffer<'r, 'data>) -> Result<()> {
+        validate_indexed_topologies(commands)?;
+        self.encoded
+            .push(self.queue.encode(self.resources, commands, None)?);
+        Ok(())
     }
 }
 
@@ -2145,7 +2281,7 @@ struct PassState {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct Uniforms {
     transform: [[f32; 4]; 4],
     color: [f32; 4],
@@ -2199,34 +2335,16 @@ struct GpuClearPipeline {
     bind_group_layout: raw::BindGroupLayout,
 }
 
-// Mapped-at-creation staging owns borrowed upload data immediately. WGPU's
-// encoder retains the staging resource until the submitted copy retires.
-fn create_staging_buffer(device: &raw::Device, data: &[u8]) -> Result<raw::Buffer> {
-    let buffer = programmable::validated(device, || {
-        Ok(device.create_buffer(&raw::BufferDescriptor {
-            label: Some("sgfx ordered upload staging"),
-            size: (data.len() as u64).next_multiple_of(raw::COPY_BUFFER_ALIGNMENT),
-            usage: raw::BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
-        }))
-    })?;
-    buffer.slice(..).get_mapped_range_mut()[..data.len()].copy_from_slice(data);
-    buffer.unmap();
-    Ok(buffer)
-}
-
-fn encode_texture_upload(
-    device: &raw::Device,
-    encoder: &mut raw::CommandEncoder,
-    texture: &GpuTexture,
-    write: ir::TextureWrite<'_>,
-) -> Result<()> {
-    let area = write.destination();
-    let row_size = area
+/// The bytes of a row of an upload, and those from one staged row to the next.
+fn texture_upload_layout(
+    format: TextureFormat,
+    write: &ir::TextureWrite<'_>,
+) -> Result<(u32, u32)> {
+    let row_size = write
+        .destination()
         .width()
         .checked_mul(
-            texture
-                .logical_format
+            format
                 .bytes_per_pixel()
                 .ok_or(Error::Unsupported(UnsupportedFeature::TextureFormat))?,
         )
@@ -2234,33 +2352,32 @@ fn encode_texture_upload(
     let stride = row_size
         .checked_next_multiple_of(raw::COPY_BYTES_PER_ROW_ALIGNMENT)
         .ok_or(Error::Unsupported(UnsupportedFeature::ResourceSize))?;
+    Ok((row_size, stride))
+}
+
+fn encode_texture_upload(
+    device: &raw::Device,
+    staging: &mut staging::Staging,
+    encoder: &mut raw::CommandEncoder,
+    texture: &GpuTexture,
+    write: ir::TextureWrite<'_>,
+) -> Result<()> {
+    let area = write.destination();
+    let (row_size, stride) = texture_upload_layout(texture.logical_format, &write)?;
     let size = u64::from(stride) * u64::from(area.height());
-    if size > device.limits().max_buffer_size {
-        return Err(Error::Unsupported(UnsupportedFeature::ResourceSize));
-    }
-    let staging = programmable::validated(device, || {
-        Ok(device.create_buffer(&raw::BufferDescriptor {
-            label: Some("sgfx ordered texture upload staging"),
-            size,
-            usage: raw::BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
-        }))
-    })?;
-    {
-        let mut destination = staging.slice(..).get_mapped_range_mut();
+    let (staging, start) = staging.write(device, size, |staged| {
         for row in 0..area.height() as usize {
             let source_start = row * write.bytes_per_row() as usize;
             let target_start = row * stride as usize;
-            destination[target_start..target_start + row_size as usize]
+            staged[target_start..target_start + row_size as usize]
                 .copy_from_slice(&write.data()[source_start..source_start + row_size as usize]);
         }
-    }
-    staging.unmap();
+    })?;
     encoder.copy_buffer_to_texture(
         raw::TexelCopyBufferInfo {
-            buffer: &staging,
+            buffer: staging,
             layout: raw::TexelCopyBufferLayout {
-                offset: 0,
+                offset: start,
                 bytes_per_row: Some(stride),
                 rows_per_image: Some(area.height()),
             },
@@ -2839,8 +2956,8 @@ fn bind_group_entries(texture: bool) -> Vec<raw::BindGroupLayoutEntry> {
         visibility: raw::ShaderStages::VERTEX | raw::ShaderStages::FRAGMENT,
         ty: raw::BindingType::Buffer {
             ty: raw::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
+            has_dynamic_offset: true,
+            min_binding_size: raw::BufferSize::new(draw_bindings::UNIFORM_SIZE),
         },
         count: None,
     }];
@@ -3168,6 +3285,7 @@ fn sampled_alpha(sample: &str, sample_format: Option<TextureFormat>) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod batch;
     mod completion;
     mod execution;
     mod programmable;
