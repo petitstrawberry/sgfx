@@ -163,6 +163,17 @@ impl MappedTargetSession {
             backend: self.backend.executor(),
         }
     }
+
+    /// Collect command buffers for one submission.
+    ///
+    /// # Returns
+    ///
+    /// An executor whose work reaches the queue with [`Batch::finish`].
+    pub fn batch(&mut self) -> Batch<'_> {
+        Batch {
+            backend: self.backend.batch(),
+        }
+    }
 }
 
 /// Host command executor selected by the SGFX frontend.
@@ -171,6 +182,32 @@ pub struct Executor<'a> {
 }
 
 impl CommandExecutor for Executor<'_> {
+    type Error = Error;
+
+    fn execute<'r, 'data>(&mut self, commands: &ir::CommandBuffer<'r, 'data>) -> Result<()> {
+        self.backend.execute(commands).map_err(Error::Wgpu)
+    }
+}
+
+/// Host executor that submits all of its command buffers together.
+///
+/// Dropping it without [`Self::finish`] submits too, but hides a failure.
+pub struct Batch<'a> {
+    backend: sgfx_backend_wgpu::Batch<'a>,
+}
+
+impl Batch<'_> {
+    /// Submit what was executed so far.
+    ///
+    /// # Returns
+    ///
+    /// Success after queue submission, or a backend error.
+    pub fn finish(self) -> Result<()> {
+        self.backend.finish().map_err(Error::Wgpu)
+    }
+}
+
+impl CommandExecutor for Batch<'_> {
     type Error = Error;
 
     fn execute<'r, 'data>(&mut self, commands: &ir::CommandBuffer<'r, 'data>) -> Result<()> {

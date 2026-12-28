@@ -45,7 +45,7 @@ mod host;
 mod scarlet;
 
 #[cfg(all(not(target_os = "scarlet"), feature = "backend-wgpu"))]
-pub use host::{Executor, MappedTargetSession, Submission, WindowContext};
+pub use host::{Batch, Executor, MappedTargetSession, Submission, WindowContext};
 #[cfg(all(target_os = "scarlet", sgfx_dynamic))]
 pub use scarlet::{
     Capabilities, Context, Device, Executor, Handle, ImageRef, MappedTargetSession, Submission,
