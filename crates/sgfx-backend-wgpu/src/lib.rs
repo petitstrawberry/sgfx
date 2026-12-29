@@ -345,6 +345,7 @@ impl Context {
             programmable: programmable::Cache::default(),
             blit: blit::Cache::default(),
             draw_bindings: Default::default(),
+            staging: Default::default(),
         }
     }
 
@@ -873,6 +874,7 @@ pub struct Resources {
     programmable: programmable::Cache,
     blit: blit::Cache,
     draw_bindings: draw_bindings::DrawBindings,
+    staging: staging::Staging,
 }
 
 impl Resources {
@@ -1409,12 +1411,15 @@ impl Queue {
             .map_err(|_| Error::InvalidState)?;
         programmable::validated(self.context.raw_device(), || {
             resources.draw_bindings.finish(self.context.raw_queue());
-            Ok(self.context.raw_queue().submit(encoded))
+            let uploads = resources.staging.finish();
+            let index = self.context.raw_queue().submit(encoded);
+            resources.staging.recall(uploads);
+            Ok(index)
         })
     }
 
-    /// Encode without submitting. The uniforms of the draws stay behind in
-    /// `resources` until [`Self::submit_encoded`].
+    /// Encode without submitting. The uniforms of the draws and the bytes of
+    /// uploads stay behind in `resources` until [`Self::submit_encoded`].
     fn encode<'r, 'data>(
         &self,
         resources: &mut Resources,
@@ -1447,7 +1452,10 @@ impl Queue {
             .lock()
             .map_err(|_| Error::InvalidState)?;
         let encoded = programmable::validated(self.context.raw_device(), || {
-            self.encode_commands(resources, commands, marker)
+            let mut staging = core::mem::take(&mut resources.staging);
+            let encoded = self.encode_commands(resources, &mut staging, commands, marker);
+            resources.staging = staging;
+            encoded
         });
         if encoded.is_err() {
             // What was cached may be invalid. Earlier draws of the submission
@@ -1457,6 +1465,7 @@ impl Queue {
                 Ok(())
             });
             resources.draw_bindings = Default::default();
+            resources.clear_pipelines.clear();
         }
         encoded
     }
@@ -1464,6 +1473,7 @@ impl Queue {
     fn encode_commands<'r, 'data>(
         &self,
         resources: &mut Resources,
+        staging: &mut staging::Staging,
         commands: &CommandBuffer<'r, 'data>,
         marker: Option<&raw::Buffer>,
     ) -> Result<raw::CommandBuffer> {
@@ -1488,7 +1498,7 @@ impl Queue {
         resources
             .draw_bindings
             .reserve(self.context.raw_device(), self.context.raw_queue(), draws);
-        let mut staging = staging::Staging::new(commands.commands().iter().map(|command| {
+        staging.expect(commands.commands().iter().map(|command| {
             match command {
                 Command::WriteBuffer { data, .. } => data.len() as u64,
                 Command::WriteTexture { texture, write } => resources
@@ -1572,7 +1582,7 @@ impl Queue {
                     let texture_resource = resources.texture(*texture)?;
                     encode_texture_upload(
                         self.context.raw_device(),
-                        &mut staging,
+                        staging,
                         &mut encoder,
                         &texture_resource,
                         *write,
@@ -1675,7 +1685,6 @@ impl Queue {
         if let Some(marker) = marker {
             encoder.clear_buffer(marker, 0, None);
         }
-        staging.finish();
         Ok(encoder.finish())
     }
 
@@ -2036,43 +2045,47 @@ impl Queue {
         pipeline: &GpuClearPipeline,
         color: ir::Color,
     ) {
-        let uniform_buffer =
-            self.context
-                .device
-                .raw_device()
-                .create_buffer(&raw::BufferDescriptor {
-                    label: Some("sgfx wgpu partial clear uniforms"),
-                    size: core::mem::size_of::<ClearUniforms>() as u64,
-                    usage: raw::BufferUsages::UNIFORM | raw::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
         let uniforms = ClearUniforms {
             color: color.components(),
         };
-        self.context.device.raw_queue().write_buffer(
-            &uniform_buffer,
-            0,
-            bytemuck::bytes_of(&uniforms),
-        );
-        let bind_group =
-            self.context
-                .device
-                .raw_device()
-                .create_bind_group(&raw::BindGroupDescriptor {
-                    label: Some("sgfx wgpu partial clear bind group"),
-                    layout: &pipeline.bind_group_layout,
-                    entries: &[raw::BindGroupEntry {
-                        binding: 0,
-                        resource: raw::BindingResource::Buffer(raw::BufferBinding {
-                            buffer: &uniform_buffer,
-                            offset: 0,
-                            size: None,
-                        }),
-                    }],
-                });
+        let mut colors = pipeline
+            .colors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = match colors.iter().position(|(known, _)| *known == uniforms) {
+            Some(index) => index,
+            None => {
+                if colors.len() == MAX_CLEAR_COLORS {
+                    colors.remove(0);
+                }
+                let group = self.clear_color(pipeline, uniforms);
+                colors.push((uniforms, group));
+                colors.len() - 1
+            }
+        };
         render_pass.set_pipeline(&pipeline.pipeline);
-        render_pass.set_bind_group(0, &bind_group, &[]);
+        render_pass.set_bind_group(0, &colors[index].1, &[]);
         render_pass.draw(0..3, 0..1);
+    }
+
+    fn clear_color(&self, pipeline: &GpuClearPipeline, uniforms: ClearUniforms) -> raw::BindGroup {
+        let device = self.context.device.raw_device();
+        let buffer = device.create_buffer(&raw::BufferDescriptor {
+            label: Some("sgfx wgpu partial clear uniforms"),
+            size: core::mem::size_of::<ClearUniforms>() as u64,
+            usage: raw::BufferUsages::UNIFORM | raw::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let queue = self.context.device.raw_queue();
+        queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&uniforms));
+        device.create_bind_group(&raw::BindGroupDescriptor {
+            label: Some("sgfx wgpu partial clear bind group"),
+            layout: &pipeline.bind_group_layout,
+            entries: &[raw::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        })
     }
 
     fn encode_draw(
@@ -2291,7 +2304,7 @@ struct Uniforms {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct ClearUniforms {
     color: [f32; 4],
 }
@@ -2333,9 +2346,13 @@ struct GpuPipeline {
     sample_mode: Option<TextureSampleMode>,
 }
 
+const MAX_CLEAR_COLORS: usize = 8;
+
 struct GpuClearPipeline {
     pipeline: raw::RenderPipeline,
     bind_group_layout: raw::BindGroupLayout,
+    /// The colors of late. A window is cleared to the same one again and again.
+    colors: std::sync::Mutex<Vec<(ClearUniforms, raw::BindGroup)>>,
 }
 
 /// The bytes of a row of an upload, and those from one staged row to the next.
@@ -2800,6 +2817,7 @@ fn create_clear_pipeline(
     GpuClearPipeline {
         pipeline,
         bind_group_layout,
+        colors: Default::default(),
     }
 }
 
