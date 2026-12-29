@@ -24,6 +24,8 @@ mod draw_bindings;
 mod programmable;
 mod queries;
 mod readback;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod shader_check;
 mod staging;
 mod vertex_input;
 pub use completion::Submission;
@@ -143,7 +145,8 @@ pub enum UnsupportedFeature {
     SurfaceFormat,
     /// Blocking waits are unavailable in a browser; use nonblocking observation.
     BlockingWait,
-    /// Programmable execution needs native synchronous validation scopes.
+    /// Push constants do not exist in a browser. Other programmable execution
+    /// is supported there.
     ProgrammableOnWeb,
     /// A buffer binding violates this WGPU device's offset alignment or size limits.
     BindingLimits,

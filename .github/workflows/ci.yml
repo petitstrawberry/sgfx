@@ -64,6 +64,11 @@ jobs:
           cargo test --locked -p sgfx-backend-wgpu
           cargo test --locked -p sgfx
           cargo test --locked -p vulkan-sgfx
+      - name: Check the browser target of the WGPU backend
+        if: matrix.toolchain == 'upstream'
+        run: |
+          rustup target add --toolchain "$RUSTUP_TOOLCHAIN" wasm32-unknown-unknown
+          cargo check --locked -p sgfx-backend-wgpu --target wasm32-unknown-unknown
       - name: Build the experimental Vulkan ICD and examples
         run: cargo build --locked -p vulkan-sgfx --examples
       - name: Lint portable crates
