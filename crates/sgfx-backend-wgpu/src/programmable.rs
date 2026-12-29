@@ -8,6 +8,8 @@ use ir::{BindGroupDesc, BindGroupLayoutDesc, BindingResource, BindingType, Shade
 #[derive(Default)]
 pub(super) struct Cache {
     shaders: Vec<(ir::ShaderModuleId, Arc<raw::ShaderModule>)>,
+    #[cfg(target_arch = "wasm32")]
+    entry_points: Vec<(ir::ShaderModuleId, shader_check::EntryPoints)>,
     layouts: Vec<(BindGroupLayoutDesc, Arc<raw::BindGroupLayout>)>,
     render: Vec<(
         ir::ProgrammableRenderPipelineId,
@@ -46,6 +48,9 @@ pub(super) struct ComputePipeline {
 
 /// Native WGPU records validation synchronously; popping this scope is an
 /// immediately-ready future, and does not wait for submitted GPU work.
+///
+/// A browser answers asynchronously, so nothing can be returned from here. It
+/// reports errors that were not found beforehand on its console.
 pub(super) fn validated<T>(device: &raw::Device, create: impl FnOnce() -> Result<T>) -> Result<T> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -82,6 +87,10 @@ impl Resources {
         self.resources.shader_module_ref(id)?;
         self.programmable
             .shaders
+            .retain(|(candidate, _)| *candidate != id);
+        #[cfg(target_arch = "wasm32")]
+        self.programmable
+            .entry_points
             .retain(|(candidate, _)| *candidate != id);
         Ok(())
     }
@@ -167,37 +176,51 @@ impl Resources {
 
     fn shader(&mut self, id: ir::ShaderModuleId) -> Result<Arc<raw::ShaderModule>> {
         self.resources.shader_module_ref(id)?;
-        #[cfg(target_arch = "wasm32")]
-        return Err(Error::Unsupported(UnsupportedFeature::ProgrammableOnWeb));
-        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((_, shader)) = self
+            .programmable
+            .shaders
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
         {
-            if let Some((_, shader)) = self
-                .programmable
-                .shaders
-                .iter()
-                .find(|(candidate, _)| *candidate == id)
-            {
-                return Ok(Arc::clone(shader));
-            }
-            let desc = self
-                .resources
-                .shader_module(self.resources.shader_module_ref(id)?)?;
-            let source = match desc.source() {
-                ShaderSource::Wgsl(source) => raw::ShaderSource::Wgsl(Cow::Borrowed(source)),
-                ShaderSource::SpirV(source) => raw::ShaderSource::SpirV(Cow::Borrowed(source)),
-            };
-            let shader = Arc::new(validated(self.context.raw_device(), || {
-                Ok(self
-                    .context
-                    .raw_device()
-                    .create_shader_module(raw::ShaderModuleDescriptor {
-                        label: Some("sgfx programmable shader"),
-                        source,
-                    }))
-            })?);
-            self.programmable.shaders.push((id, Arc::clone(&shader)));
-            Ok(shader)
+            return Ok(Arc::clone(shader));
         }
+        let desc = self
+            .resources
+            .shader_module(self.resources.shader_module_ref(id)?)?;
+        // A browser reports a faulty shader later, and not to this call.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let entry_points = shader_check::check(desc.source())?;
+            self.programmable.entry_points.push((id, entry_points));
+        }
+        let source = match desc.source() {
+            ShaderSource::Wgsl(source) => raw::ShaderSource::Wgsl(Cow::Borrowed(source)),
+            ShaderSource::SpirV(source) => raw::ShaderSource::SpirV(Cow::Borrowed(source)),
+        };
+        let shader = Arc::new(validated(self.context.raw_device(), || {
+            Ok(self
+                .context
+                .raw_device()
+                .create_shader_module(raw::ShaderModuleDescriptor {
+                    label: Some("sgfx programmable shader"),
+                    source,
+                }))
+        })?);
+        self.programmable.shaders.push((id, Arc::clone(&shader)));
+        Ok(shader)
+    }
+
+    fn entry_shader(&mut self, entry: &ir::ShaderEntryPoint) -> Result<Arc<raw::ShaderModule>> {
+        let shader = self.shader(entry.module())?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut checked = self.programmable.entry_points.iter();
+            let (_, names) = checked
+                .find(|(candidate, _)| *candidate == entry.module())
+                .ok_or(Error::InvalidState)?;
+            names.require(entry.stage(), entry.entry_point())?;
+        }
+        Ok(shader)
     }
 
     fn programmable_layout(
@@ -296,6 +319,9 @@ impl Resources {
         desc: &ir::PipelineLayoutDesc,
         active: raw::ShaderStages,
     ) -> Result<raw::PipelineLayout> {
+        if cfg!(target_arch = "wasm32") && !desc.push_constant_ranges().is_empty() {
+            return Err(Error::Unsupported(UnsupportedFeature::ProgrammableOnWeb));
+        }
         let layouts = desc
             .bind_groups()
             .iter()
@@ -354,7 +380,7 @@ impl Resources {
             .map(|attribute| attribute.location())
             .collect::<Vec<_>>();
         let vertex = if locations.is_empty() {
-            self.shader(desc.vertex().module())?
+            self.entry_shader(desc.vertex())?
         } else {
             let shader = self
                 .resources
@@ -374,7 +400,7 @@ impl Resources {
                     }))
             })?)
         };
-        let fragment = self.shader(desc.fragment().module())?;
+        let fragment = self.entry_shader(desc.fragment())?;
         let layout = self.pipeline_layout(
             desc.layout(),
             raw::ShaderStages::VERTEX | raw::ShaderStages::FRAGMENT,
@@ -560,7 +586,7 @@ impl Resources {
         let desc = self
             .resources
             .compute_pipeline(self.resources.compute_pipeline_ref(id)?)?;
-        let shader = self.shader(desc.shader().module())?;
+        let shader = self.entry_shader(desc.shader())?;
         let layout = self.pipeline_layout(desc.layout(), raw::ShaderStages::COMPUTE)?;
         let pipeline = validated(self.context.raw_device(), || {
             Ok(self

@@ -77,6 +77,10 @@ rollback guarantee. Completion reports device loss separately from retirement.
 Finite host waits drive nonblocking WGPU progress with short bounded sleeps;
 indefinite native-host waits use the submission index. Browser blocking waits
 are explicitly unsupported; browser support is not certified by native tests.
+A browser validates asynchronously, so shaders and their entry points are parsed
+and validated before they are passed to it, and faults are returned as on native
+hosts. Other faults, such as bindings that do not match the shader, only appear on
+its console. Pipelines with push constants are unsupported there.
 
 ## Ownership and lifetime
 
