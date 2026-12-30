@@ -11,13 +11,6 @@
 
 extern crate alloc;
 
-#[cfg(all(
-    not(feature = "std"),
-    target_os = "scarlet",
-    feature = "legacy-scarlet-std"
-))]
-extern crate scarlet_std as std;
-
 use core::fmt;
 
 pub use sgfx_core::{backend, ir};
@@ -182,8 +175,8 @@ impl BackendPreference {
     /// # Returns
     ///
     /// The parsed [`BACKEND_ENV`] value, or [`BackendPreference::Auto`] when
-    /// the variable is absent. Without `std` or Scarlet's legacy runtime
-    /// feature, environment lookup is unavailable and this returns `Auto`.
+    /// the variable is absent. Without the `std` feature, environment
+    /// lookup is unavailable and this returns `Auto`.
     pub fn from_environment() -> Result<Self> {
         match backend_environment_value() {
             Some(value) => Self::parse(value.as_str()),
@@ -603,19 +596,7 @@ fn backend_environment_value() -> Option<std::string::String> {
     std::env::var(BACKEND_ENV).ok()
 }
 
-#[cfg(all(
-    not(feature = "std"),
-    target_os = "scarlet",
-    feature = "legacy-scarlet-std"
-))]
-fn backend_environment_value() -> Option<std::string::String> {
-    std::env::var(BACKEND_ENV)
-}
-
-#[cfg(not(any(
-    feature = "std",
-    all(target_os = "scarlet", feature = "legacy-scarlet-std")
-)))]
+#[cfg(not(feature = "std"))]
 fn backend_environment_value() -> Option<alloc::string::String> {
     None
 }

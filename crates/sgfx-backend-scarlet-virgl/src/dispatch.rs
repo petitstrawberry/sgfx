@@ -3,18 +3,11 @@
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-#[cfg(feature = "std")]
 use std::sync::Condvar;
 use std::sync::{Mutex, MutexGuard};
 
 use gpu_raw::{GpuCompletion, GpuQueue, GpuSubmitError};
-#[cfg(feature = "std")]
 use scarlet_os::{
-    ipc::pipe,
-    poll::{POLLIN, PollHandle, poll},
-};
-#[cfg(not(feature = "std"))]
-use std::{
     ipc::pipe,
     poll::{POLLIN, PollHandle, poll},
 };
@@ -29,16 +22,9 @@ use crate::{Handle, HandleError, HandleResult, IrSubmitError};
 use sgfx_core::backend::CompletionStatus;
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    #[cfg(feature = "std")]
-    {
-        mutex
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        mutex.lock()
-    }
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,10 +61,7 @@ fn native_status(completion: &GpuCompletion) -> Result<bool, Failure> {
 }
 
 fn trace_failure(operation: &str, error: impl core::fmt::Debug) {
-    #[cfg(feature = "std")]
     std::eprintln!("[SGFX native] {operation} failed: {error:?}");
-    #[cfg(not(feature = "std"))]
-    let _ = (operation, error);
 }
 
 // One coalesced byte is sufficient and cannot fill the pipe. Queue wakeups have
@@ -138,10 +121,7 @@ impl Event {
 pub(crate) struct Signal {
     bytes: usize,
     result: Mutex<Option<Result<(), Failure>>>,
-    #[cfg(feature = "std")]
     changed: Condvar,
-    #[cfg(not(feature = "std"))]
-    event: Event,
 }
 
 impl Signal {
@@ -153,10 +133,7 @@ impl Signal {
         Ok(Self {
             bytes,
             result: Mutex::new(None),
-            #[cfg(feature = "std")]
             changed: Condvar::new(),
-            #[cfg(not(feature = "std"))]
-            event: Event::new()?,
         })
     }
 
@@ -168,7 +145,6 @@ impl Signal {
         }
     }
 
-    #[cfg(feature = "std")]
     pub(crate) fn wait(
         &self,
         timeout: Option<Duration>,
@@ -202,41 +178,9 @@ impl Signal {
         }
     }
 
-    #[cfg(not(feature = "std"))]
-    pub(crate) fn wait(
-        &self,
-        timeout: Option<Duration>,
-    ) -> Result<CompletionStatus, IrSubmitError> {
-        let started = monotonic_time_ns();
-        loop {
-            let status = self.poll()?;
-            if status == CompletionStatus::Complete {
-                return Ok(status);
-            }
-            let remaining = timeout.map(|limit| {
-                limit.saturating_sub(Duration::from_nanos(
-                    monotonic_time_ns().saturating_sub(started),
-                ))
-            });
-            if remaining == Some(Duration::ZERO) {
-                return Ok(CompletionStatus::Pending);
-            }
-            // A lost notification cannot strand terminal observation. Ordinary
-            // completion wakes immediately; this is only an error fallback.
-            let duration = remaining
-                .unwrap_or(Duration::from_millis(100))
-                .min(Duration::from_millis(100));
-            poll(&mut [self.event.poll_handle()], duration.as_nanos() as i64)
-                .map_err(|error| IrSubmitError::Backend(HandleError::SystemError(error)))?;
-        }
-    }
-
     pub(crate) fn complete(&self, result: Result<(), Failure>) {
         *lock(&self.result) = Some(result);
-        #[cfg(feature = "std")]
         self.changed.notify_all();
-        #[cfg(not(feature = "std"))]
-        self.event.notify();
     }
 }
 

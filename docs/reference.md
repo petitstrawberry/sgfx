@@ -94,7 +94,6 @@ See the [facade manifest](../crates/sgfx/Cargo.toml) for the feature definitions
 | No defaults, `backend-wgpu` | Host WGPU integration without SGFX environment lookup. WGPU itself still requires std. |
 | No defaults, `std` | Rust std support; select an execution backend separately. |
 | No defaults, `std, backend-dynamic` | Scarlet runtime discovery of installed complete backends through the C ABI, without driver implementations in the application dependency graph. |
-| No defaults, `legacy-scarlet-std` | Older Scarlet userspace runtime configuration; `scarlet-std` is its compatibility alias. Not the normal std targets. |
 
 Use `Instance::new()` to read `SGFX_BACKEND`, or
 `Instance::with_preference(BackendPreference::...)` to choose explicitly.

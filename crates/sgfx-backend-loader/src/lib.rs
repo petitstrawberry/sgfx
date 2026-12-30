@@ -2,19 +2,9 @@
 //! symbol resolution never occur on the rendering path. Drivers remain resident
 //! for process lifetime, including while native GPU workers are still running.
 
-#![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;
-#[cfg(all(
-    not(feature = "std"),
-    feature = "legacy-scarlet-std",
-    target_os = "scarlet"
-))]
-extern crate scarlet_std as std;
-#[cfg(not(any(
-    feature = "std",
-    all(feature = "legacy-scarlet-std", target_os = "scarlet")
-)))]
-compile_error!("SGFX loader requires std or legacy-scarlet-std");
+#[cfg(not(feature = "std"))]
+compile_error!("the SGFX loader requires its std feature");
 use alloc::{
     ffi::CString,
     format,
@@ -334,10 +324,7 @@ unsafe fn load_query(library: *mut c_void) -> Result<Option<abi::QueryApi>, Erro
 impl LoadedBackend {
     pub fn load(manifest: &Manifest) -> Result<Arc<Self>, Error> {
         let path = platform::absolute(&manifest.library)?;
-        #[cfg(feature = "std")]
         let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(not(feature = "std"))]
-        let mut loaded = LOADED.lock();
         if let Some((_, backend)) = loaded.iter().find(|(p, _)| p == &path) {
             if backend.name != manifest.name || backend.gpu_backend != manifest.gpu_backend {
                 return Err(Error("driver manifest differs from loaded library".into()));
@@ -369,13 +356,13 @@ impl LoadedBackend {
         }
         let entry: abi::GetApi = unsafe { core::mem::transmute(address) };
         let mut table = core::mem::MaybeUninit::<abi::BackendApi>::uninit();
-        #[cfg(all(feature = "std", target_arch = "aarch64"))]
+        #[cfg(target_arch = "aarch64")]
         let cpu_features = if std::arch::is_aarch64_feature_detected!("lse") {
             abi::CPU_AARCH64_LSE
         } else {
             0
         };
-        #[cfg(not(all(feature = "std", target_arch = "aarch64")))]
+        #[cfg(not(target_arch = "aarch64"))]
         let cpu_features = 0;
         let host = abi::HostInfo {
             size: core::mem::size_of::<abi::HostInfo>() as u32,
@@ -475,10 +462,7 @@ fn default_driver_directory(linux: bool) -> &'static str {
 }
 
 pub fn driver_directories() -> Vec<String> {
-    #[cfg(feature = "std")]
     let value = std::env::var("SGFX_DRIVER_PATH").ok();
-    #[cfg(not(feature = "std"))]
-    let value = std::env::var("SGFX_DRIVER_PATH");
     match value {
         Some(value) => value
             .split(':')
@@ -491,7 +475,7 @@ pub fn driver_directories() -> Vec<String> {
     }
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

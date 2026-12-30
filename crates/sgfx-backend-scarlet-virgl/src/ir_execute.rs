@@ -3,7 +3,7 @@
 use alloc::{borrow::Cow, rc::Rc, vec::Vec};
 #[cfg(feature = "programmable")]
 use core::cell::RefCell;
-#[cfg(all(feature = "std", feature = "programmable"))]
+#[cfg(feature = "programmable")]
 #[path = "compute_ir.rs"]
 mod compute;
 #[path = "programmable.rs"]
@@ -182,7 +182,6 @@ impl Drop for IrResources {
     fn drop(&mut self) {
         if let Err(error) = self.cleanup() {
             self.abandon_cleanup();
-            #[cfg(feature = "std")]
             std::eprintln!("[SGFX teardown] stage=ir_resources error={error:?}");
         }
     }
@@ -454,7 +453,6 @@ impl IrResources {
             || !descriptor.usage().contains(TextureUsage::SAMPLED)
             || descriptor.usage().contains(TextureUsage::PRESENT)
         {
-            #[cfg(feature = "std")]
             std::eprintln!(
                 "[SGFX import] stage=map_logical_texture texture={texture:?} descriptor={descriptor:?}"
             );
@@ -2095,7 +2093,7 @@ impl Queue {
         resources: &mut IrResources,
         commands: &CommandBuffer<'r, 'data>,
     ) -> Result<Submission, SubmitError<IrSubmitError, Submission>> {
-        #[cfg(all(feature = "std", feature = "programmable"))]
+        #[cfg(feature = "programmable")]
         if compute::contains_compute(commands).map_err(SubmitError::Rejected)? {
             return self.submit_compute_async(context, resources, commands);
         }
@@ -2216,7 +2214,7 @@ impl Queue {
         resources: &mut IrResources,
         commands: &CommandBuffer<'r, 'data>,
     ) -> Result<(), IrSubmitError> {
-        #[cfg(all(feature = "std", feature = "programmable"))]
+        #[cfg(feature = "programmable")]
         if compute::contains_compute(commands)? {
             return self
                 .submit_compute_async(context, resources, commands)

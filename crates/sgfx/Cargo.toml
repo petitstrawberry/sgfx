@@ -18,16 +18,6 @@ std = [
     "scarlet-os?/std",
     "gpu-raw?/std",
 ]
-legacy-scarlet-std = [
-    "backend-wgpu",
-    "backend-dynamic",
-    "dep:scarlet-std",
-    "sgfx-backend-loader?/legacy-scarlet-std",
-    "gpu-raw?/scarlet-std",
-]
-# Compatibility alias for consumers that previously selected Scarlet's
-# no_std support directly on the `sgfx` package.
-scarlet-std = ["legacy-scarlet-std"]
 backend-wgpu = [
     "dep:pollster",
     "dep:raw-window-handle",
@@ -52,7 +42,6 @@ wgpu = { version = "24", features = ["spirv"], optional = true }
 
 [target.'cfg(target_os = "scarlet")'.dependencies]
 scarlet-os = { git = "https://github.com/petitstrawberry/Scarlet", rev = "b0527aaccc1a08e2e9a7899a5f9302628de9c29a", default-features = false, optional = true }
-scarlet-std = { git = "https://github.com/petitstrawberry/Scarlet", rev = "b0527aaccc1a08e2e9a7899a5f9302628de9c29a", optional = true }
 gpu-raw = { git = "https://github.com/petitstrawberry/Scarlet", rev = "b0527aaccc1a08e2e9a7899a5f9302628de9c29a", default-features = false, optional = true }
 
 # Scarlet Linux-ABI clients use the native GPU transport on AArch64.
@@ -70,7 +59,3 @@ required-features = ["backend-wgpu"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("scarlet"))'] }
-
-[[example]]
-name = "legacy_dynamic_smoke"
-required-features = ["legacy-scarlet-std"]

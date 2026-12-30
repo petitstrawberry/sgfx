@@ -156,17 +156,17 @@ jobs:
           cargo tree --locked -p sgfx --target '${{ matrix.target }}' --prefix none > "$CARGO_TARGET_DIR/default-tree.txt"
           cargo tree --locked -p sgfx --target '${{ matrix.target }}' --no-default-features --features std,backend-dynamic --prefix none > "$CARGO_TARGET_DIR/dynamic-tree.txt"
           cargo tree --locked -p sgfx --target '${{ matrix.target }}' --no-default-features --features std,backend-dynamic --edges normal --depth 1 --prefix none > "$CARGO_TARGET_DIR/dynamic-direct-tree.txt"
-          cargo tree --locked -p sgfx --target '${{ matrix.target }}' --no-default-features --features legacy-scarlet-std --prefix none > "$CARGO_TARGET_DIR/legacy-tree.txt"
           cargo metadata --locked --no-deps --format-version 1 > "$CARGO_TARGET_DIR/metadata.json"
           python3 - <<'PY'
           import os, json
           from pathlib import Path
           target = Path(os.environ['CARGO_TARGET_DIR'])
-          for name in ('default-tree.txt', 'dynamic-tree.txt', 'legacy-tree.txt'):
+          for name in ('default-tree.txt', 'dynamic-tree.txt'):
               tree = (target / name).read_text()
               assert 'sgfx-backend-loader v' in tree, name
               assert 'sgfx-backend-scarlet-virgl v' not in tree, name
               assert 'sgfx-backend-scarlet-adreno v' not in tree, name
+              assert 'scarlet-std v' not in tree, name
           metadata = json.loads((target / 'metadata.json').read_text())
           facade = next(package for package in metadata['packages'] if package['name'] == 'sgfx')
           assert not any(dependency['name'].startswith('sgfx-backend-scarlet-') for dependency in facade['dependencies'])

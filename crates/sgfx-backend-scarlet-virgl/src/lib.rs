@@ -6,11 +6,7 @@
 //! can use mapped-target sessions so none of that execution policy leaks into
 //! platform or renderer code.
 
-#![cfg_attr(not(feature = "std"), no_std)]
-
 extern crate alloc;
-#[cfg(not(feature = "std"))]
-extern crate scarlet_std as std;
 
 use alloc::{rc::Rc, vec::Vec};
 use gpu_raw::{
@@ -18,14 +14,8 @@ use gpu_raw::{
     GPU_EXECUTION_SUPPORT_IMAGE_UPLOAD, GPU_EXECUTION_SUPPORT_PRESENTATION,
     GPU_EXECUTION_SUPPORT_QUEUE, GPU_RESULT_SUCCESS, Gpu, GpuQueryInfo,
 };
-#[cfg(feature = "std")]
 pub use scarlet_os::handle::{Handle, HandleError, HandleResult};
-#[cfg(feature = "std")]
 use scarlet_os::ipc::SharedMemory;
-#[cfg(not(feature = "std"))]
-pub use std::handle::{Handle, HandleError, HandleResult};
-#[cfg(not(feature = "std"))]
-use std::ipc::SharedMemory;
 
 /// Stable backend identifier advertised by Scarlet's VirtIO GPU transport.
 pub const BACKEND_ID: &[u8] = b"virtio-gpu";
@@ -50,13 +40,12 @@ pub fn matches_backend_id(backend_id: &[u8]) -> bool {
 pub use sgfx_core::ir;
 
 mod completion;
-#[cfg(all(feature = "std", feature = "programmable"))]
+#[cfg(feature = "programmable")]
 mod compute;
 mod dispatch;
 mod driver;
 mod ir_execute;
 mod packets;
-#[cfg(feature = "std")]
 mod queries;
 mod scheduler;
 mod virgl;
@@ -244,12 +233,12 @@ impl Device {
     /// True only after an isolated native compute dispatch writes the expected
     /// bytes and a fenced GPU-to-host transfer reads them back.
     pub fn supports_compute(&self) -> bool {
-        #[cfg(all(feature = "std", feature = "programmable"))]
+        #[cfg(feature = "programmable")]
         {
             let driver::Device::Virgl(device) = self.backend.as_ref();
             device.supports_compute()
         }
-        #[cfg(not(all(feature = "std", feature = "programmable")))]
+        #[cfg(not(feature = "programmable"))]
         {
             false
         }
@@ -327,15 +316,12 @@ pub struct Context {
 
 impl Context {
     /// Return an actual GPU timestamp in nanoseconds after prior context work.
-    #[cfg(feature = "std")]
     pub fn begin_query(&self, kind: u32, mask: u32) -> HandleResult<()> {
         self.backend.begin_query(kind, mask)
     }
-    #[cfg(feature = "std")]
     pub fn end_query(&self, kind: u32, count: usize) -> HandleResult<Vec<u64>> {
         self.backend.end_query(kind, count)
     }
-    #[cfg(feature = "std")]
     pub fn timestamp_ns(&self) -> HandleResult<u64> {
         self.backend.timestamp_ns()
     }
@@ -720,7 +706,6 @@ impl Drop for MappedTargetSession {
         })();
         if let Err(error) = result {
             self.resources.abandon_cleanup();
-            #[cfg(feature = "std")]
             std::eprintln!("[SGFX teardown] stage=mapped_session error={error:?}");
         }
     }

@@ -4,18 +4,12 @@ use alloc::{borrow::Cow, rc::Rc, vec::Vec};
 use gpu_raw::{Gpu, GpuQueryInfo};
 
 use crate::completion::SubmitMode;
-#[cfg(feature = "std")]
 use scarlet_os::handle::{Handle, HandleError, HandleResult};
-#[cfg(not(feature = "std"))]
-use std::handle::{Handle, HandleError, HandleResult};
 
 use crate::{
     Capabilities, Color, PipelineDesc, PixelRect, SourceAlpha, VertexClip4Color3, Viewport, virgl,
 };
-#[cfg(feature = "std")]
 use scarlet_os::ipc::SharedMemory;
-#[cfg(not(feature = "std"))]
-use std::ipc::SharedMemory;
 
 pub(crate) enum Device {
     Virgl(Rc<virgl::Device>),
@@ -55,19 +49,16 @@ pub(crate) enum Context {
 }
 
 impl Context {
-    #[cfg(feature = "std")]
     pub(crate) fn begin_query(&self, kind: u32, mask: u32) -> HandleResult<()> {
         match self {
             Self::Virgl(c) => c.begin_query(kind, mask),
         }
     }
-    #[cfg(feature = "std")]
     pub(crate) fn end_query(&self, kind: u32, count: usize) -> HandleResult<Vec<u64>> {
         match self {
             Self::Virgl(c) => c.end_query(kind, count),
         }
     }
-    #[cfg(feature = "std")]
     pub(crate) fn timestamp_ns(&self) -> HandleResult<u64> {
         match self {
             Self::Virgl(c) => c.timestamp_ns(),
