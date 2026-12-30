@@ -52,9 +52,10 @@ frontend. Scarlet GPU ABI crates such as `gpu-raw` remain in Scarlet.
 
 All SGFX crates above, including their Rust `pub` interfaces and the external
 Adreno backend/codegen, are components of a coordinated driver/renderer build.
-Their Rust APIs can evolve with the frontend and backend consumers; SGFX 1.x
-does not promise unchanged Rust signatures across releases. Direct Rust users
-must select a compatible revision/lockfile set and rebuild its components.
+Their Rust APIs evolve with the frontend and backend consumers; a release that
+changes them has a new major version, as Cargo expects. See
+[version numbers](docs/1.0-contract.md#version-numbers). Between releases, direct
+Rust users must select a compatible set of revisions and rebuild its components.
 
 The intended application-facing graphics boundary is the Vulkan C ABI. The
 experimental `vulkan-sgfx` frontend depends only on the SGFX execution facade;
