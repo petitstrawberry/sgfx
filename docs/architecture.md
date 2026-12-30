@@ -119,7 +119,7 @@ The application-facing graphics boundary is the Vulkan C ABI. SGFX's IR/traits,
 facade, direct backend/codegen APIs, exposed Rust dependency types and feature
 recipes are internal integration interfaces whose consumers are updated and
 rebuilt together. There is no planned independently loaded SGFX Rust ABI, and
-no blanket 1.x source freeze of these interfaces.
+these interfaces change with a new [major version](1.0-contract.md#version-numbers).
 
 An internal signature change requires migrating affected components in the
 same compatible revision set. It does not require changing the application's
