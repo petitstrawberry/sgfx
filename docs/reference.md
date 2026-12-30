@@ -89,7 +89,7 @@ See the [facade manifest](../crates/sgfx/Cargo.toml) for the feature definitions
 | Build configuration | Available facade |
 | --- | --- |
 | Defaults on a host target | Rust std and WGPU window/session execution. |
-| Defaults on `riscv64gc-unknown-scarlet` or `aarch64-unknown-scarlet` | Rust std, runtime discovery of installed drivers and compiled Adreno; the opened GPU determines automatic selection. |
+| Defaults on `riscv64gc-unknown-scarlet`, `aarch64-unknown-scarlet` or `x86_64-unknown-scarlet` | Rust std and runtime discovery of installed drivers; no driver is compiled in. The opened GPU determines automatic selection. |
 | `default-features = false`, no features | IR/trait reexports and selection types, but no executor or usable backend. |
 | No defaults, `backend-wgpu` | Host WGPU integration without SGFX environment lookup. WGPU itself still requires std. |
 | No defaults, `std` | Rust std support; select an execution backend separately. |
