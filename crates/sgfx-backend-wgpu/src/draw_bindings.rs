@@ -65,14 +65,15 @@ impl DrawBindings {
         }
     }
 
-    /// The bind group of a draw and the offset of its uniforms.
+    /// The index of the bind group of a draw and the offset of its uniforms. The
+    /// index stands for that group until the next call of `reserve` or `finish`.
     pub fn bind(
         &mut self,
         device: &raw::Device,
         layout: &raw::BindGroupLayout,
         uniforms: Uniforms,
         sampled: Option<Sampled>,
-    ) -> Option<(&raw::BindGroup, u32)> {
+    ) -> Option<(usize, u32)> {
         let offset = match self.last {
             Some((last, offset)) if last == uniforms => offset,
             _ => {
@@ -100,9 +101,12 @@ impl DrawBindings {
                 self.groups.len() - 1
             }
         };
-        let group = &mut self.groups[index];
-        group.last_used = self.submission;
-        Some((&group.group, offset))
+        self.groups[index].last_used = self.submission;
+        Some((index, offset))
+    }
+
+    pub fn group(&self, index: usize) -> &raw::BindGroup {
+        &self.groups[index].group
     }
 
     fn write(&mut self, queue: &raw::Queue) {

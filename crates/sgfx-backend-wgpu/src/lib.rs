@@ -1808,6 +1808,7 @@ impl Queue {
             render_pass.begin_pipeline_statistics_query(set, 0);
         }
         let mut state = PassState {
+            applied: Applied::default(),
             pipeline: None,
             pipeline_id: None,
             vertex_buffers: std::array::from_fn(|_| None),
@@ -1832,7 +1833,8 @@ impl Queue {
                     if pipeline.has_depth != state.has_depth_attachment {
                         return Err(Error::InvalidState);
                     }
-                    render_pass.set_pipeline(&pipeline.pipeline);
+                    // The texture can ask for another variant of it, so it is
+                    // set with the draw.
                 }
                 Command::SetProgrammablePipeline(pipeline) => {
                     let pipeline = resources.programmable_pipeline(
@@ -1844,6 +1846,7 @@ impl Queue {
                         return Err(Error::InvalidState);
                     }
                     render_pass.set_pipeline(&pipeline.pipeline);
+                    state.applied.forget_draws();
                     state.programmable = Some(pipeline);
                     state.pipeline = None;
                     state.pipeline_id = None;
@@ -1894,8 +1897,6 @@ impl Queue {
                             return Err(Error::InvalidState);
                         }
                         state.pipeline = Some(pipeline);
-                        let pipeline = state.pipeline.as_ref().ok_or(Error::InvalidState)?;
-                        render_pass.set_pipeline(&pipeline.pipeline);
                     }
                 }
                 Command::SetSampler(sampler) => {
@@ -1905,12 +1906,16 @@ impl Queue {
                 Command::SetUniforms(uniforms) => state.uniforms = Some(*uniforms),
                 Command::SetScissor(scissor) => {
                     let rectangle = scissor.unwrap_or(desc.area());
-                    render_pass.set_scissor_rect(
+                    let [x, y, width, height] = [
                         rectangle.x(),
                         rectangle.y(),
                         rectangle.width(),
                         rectangle.height(),
-                    );
+                    ];
+                    if state.applied.scissor != Some([x, y, width, height]) {
+                        render_pass.set_scissor_rect(x, y, width, height);
+                        state.applied.scissor = Some([x, y, width, height]);
+                    }
                 }
                 Command::SetBlendConstant([r, g, b, a]) => {
                     render_pass.set_blend_constant(raw::Color {
@@ -1942,7 +1947,7 @@ impl Queue {
                     self.encode_draw(
                         &mut render_pass,
                         &mut resources.draw_bindings,
-                        &state,
+                        &mut state,
                         *vertex_count,
                         *first_vertex,
                         0..1,
@@ -1964,7 +1969,7 @@ impl Queue {
                     self.encode_indexed_draw(
                         &mut render_pass,
                         &mut resources.draw_bindings,
-                        &state,
+                        &mut state,
                         *first_index..*first_index + *index_count,
                         *base_vertex,
                         0..1,
@@ -1987,7 +1992,7 @@ impl Queue {
                     self.encode_draw(
                         &mut render_pass,
                         &mut resources.draw_bindings,
-                        &state,
+                        &mut state,
                         *vertex_count,
                         *first_vertex,
                         *first_instance..*first_instance + *instance_count,
@@ -2011,7 +2016,7 @@ impl Queue {
                     self.encode_indexed_draw(
                         &mut render_pass,
                         &mut resources.draw_bindings,
-                        &state,
+                        &mut state,
                         *first_index..*first_index + *index_count,
                         *base_vertex,
                         *first_instance..*first_instance + *instance_count,
@@ -2092,7 +2097,7 @@ impl Queue {
         &self,
         render_pass: &mut raw::RenderPass<'_>,
         bindings: &mut draw_bindings::DrawBindings,
-        state: &PassState,
+        state: &mut PassState,
         vertex_count: u32,
         first_vertex: u32,
         instances: core::ops::Range<u32>,
@@ -2102,13 +2107,7 @@ impl Queue {
             render_pass.draw(first_vertex..first_vertex + vertex_count, instances);
             return Ok(());
         }
-        let pipeline = state.pipeline.as_ref().ok_or(Error::InvalidState)?;
-        let (vertex_buffer, offset) = state.vertex_buffers[0]
-            .as_ref()
-            .ok_or(Error::InvalidState)?;
-        let uniforms = state.uniforms.ok_or(Error::InvalidState)?;
-        self.set_draw_bindings(render_pass, bindings, pipeline, uniforms, state)?;
-        render_pass.set_vertex_buffer(0, vertex_buffer.buffer.slice(*offset..));
+        self.prepare_draw(render_pass, bindings, state)?;
         render_pass.draw(first_vertex..first_vertex + vertex_count, 0..1);
         Ok(())
     }
@@ -2117,7 +2116,7 @@ impl Queue {
         &self,
         render_pass: &mut raw::RenderPass<'_>,
         bindings: &mut draw_bindings::DrawBindings,
-        state: &PassState,
+        state: &mut PassState,
         indices: core::ops::Range<u32>,
         base_vertex: i32,
         instances: core::ops::Range<u32>,
@@ -2136,19 +2135,13 @@ impl Queue {
             render_pass.draw_indexed(indices, base_vertex, instances);
             return Ok(());
         }
-        let pipeline = state.pipeline.as_ref().ok_or(Error::InvalidState)?;
-        let (vertex_buffer, vertex_offset) = state.vertex_buffers[0]
-            .as_ref()
-            .ok_or(Error::InvalidState)?;
-        let (index_buffer, index_offset, index_kind) =
-            state.index_buffer.as_ref().ok_or(Error::InvalidState)?;
-        let uniforms = state.uniforms.ok_or(Error::InvalidState)?;
-        self.set_draw_bindings(render_pass, bindings, pipeline, uniforms, state)?;
-        render_pass.set_vertex_buffer(0, vertex_buffer.buffer.slice(*vertex_offset..));
-        render_pass.set_index_buffer(
-            index_buffer.buffer.slice(*index_offset..),
-            index_format(*index_kind),
-        );
+        self.prepare_draw(render_pass, bindings, state)?;
+        let (buffer, offset, format) = state.index_buffer.as_ref().ok_or(Error::InvalidState)?;
+        let wanted = Some((Arc::as_ptr(buffer), *offset, *format));
+        if state.applied.index_buffer != wanted {
+            render_pass.set_index_buffer(buffer.buffer.slice(*offset..), index_format(*format));
+            state.applied.index_buffer = wanted;
+        }
         render_pass.draw_indexed(indices, base_vertex, 0..1);
         Ok(())
     }
@@ -2178,14 +2171,19 @@ impl Queue {
         Ok(())
     }
 
-    fn set_draw_bindings(
+    /// Set what a draw with a fixed-function pipeline needs and the pass does
+    /// not have yet.
+    fn prepare_draw(
         &self,
         render_pass: &mut raw::RenderPass<'_>,
         bindings: &mut draw_bindings::DrawBindings,
-        pipeline: &GpuPipeline,
-        uniforms: DrawUniforms,
-        state: &PassState,
+        state: &mut PassState,
     ) -> Result<()> {
+        let pipeline = state.pipeline.as_ref().ok_or(Error::InvalidState)?;
+        let (vertex_buffer, offset) = state.vertex_buffers[0]
+            .as_ref()
+            .ok_or(Error::InvalidState)?;
+        let uniforms = state.uniforms.ok_or(Error::InvalidState)?;
         let sampled = if pipeline.requires_texture {
             let texture = state.texture.as_ref().ok_or(Error::InvalidState)?;
             let sampler = state.sampler.as_ref().ok_or(Error::InvalidState)?;
@@ -2198,7 +2196,7 @@ impl Queue {
         } else {
             None
         };
-        let (group, offset) = bindings
+        let bound = bindings
             .bind(
                 self.context.raw_device(),
                 &pipeline.bind_group_layout,
@@ -2206,7 +2204,21 @@ impl Queue {
                 sampled,
             )
             .ok_or(Error::InvalidState)?;
-        render_pass.set_bind_group(0, group, &[offset]);
+        let applied = &mut state.applied;
+        if applied.pipeline != Some(Arc::as_ptr(pipeline)) {
+            render_pass.set_pipeline(&pipeline.pipeline);
+            applied.pipeline = Some(Arc::as_ptr(pipeline));
+        }
+        if applied.bindings != Some(bound) {
+            let (group, offset) = bound;
+            render_pass.set_bind_group(0, bindings.group(group), &[offset]);
+            applied.bindings = Some(bound);
+        }
+        let wanted = Some((Arc::as_ptr(vertex_buffer), *offset));
+        if applied.vertex_buffer != wanted {
+            render_pass.set_vertex_buffer(0, vertex_buffer.buffer.slice(*offset..));
+            applied.vertex_buffer = wanted;
+        }
         Ok(())
     }
 }
@@ -2283,7 +2295,31 @@ impl CommandSubmitter for Executor<'_> {
     }
 }
 
+/// What the pass already has. Most draws differ from the one before in little,
+/// and each setting costs a look at its resources and a command.
+#[derive(Default)]
+struct Applied {
+    /// By address, which stays theirs while the resources hold them.
+    pipeline: Option<*const GpuPipeline>,
+    vertex_buffer: Option<(*const GpuBuffer, u64)>,
+    index_buffer: Option<(*const GpuBuffer, u64, IndexFormat)>,
+    /// The group of [`draw_bindings::DrawBindings`] and the offset into it.
+    bindings: Option<(usize, u32)>,
+    scissor: Option<[u32; 4]>,
+}
+
+impl Applied {
+    /// Programmable draws set anything.
+    fn forget_draws(&mut self) {
+        *self = Self {
+            scissor: self.scissor,
+            ..Self::default()
+        };
+    }
+}
+
 struct PassState {
+    applied: Applied,
     pipeline: Option<Arc<GpuPipeline>>,
     pipeline_id: Option<RenderPipelineId>,
     vertex_buffers: [Option<(Arc<GpuBuffer>, u64)>; ir::MAX_VERTEX_BUFFERS],
