@@ -345,6 +345,7 @@ impl Context {
             programmable: programmable::Cache::default(),
             blit: blit::Cache::default(),
             draw_bindings: Default::default(),
+            staging: Default::default(),
         }
     }
 
@@ -873,6 +874,7 @@ pub struct Resources {
     programmable: programmable::Cache,
     blit: blit::Cache,
     draw_bindings: draw_bindings::DrawBindings,
+    staging: staging::Staging,
 }
 
 impl Resources {
@@ -1409,12 +1411,15 @@ impl Queue {
             .map_err(|_| Error::InvalidState)?;
         programmable::validated(self.context.raw_device(), || {
             resources.draw_bindings.finish(self.context.raw_queue());
-            Ok(self.context.raw_queue().submit(encoded))
+            let uploads = resources.staging.finish();
+            let index = self.context.raw_queue().submit(encoded);
+            resources.staging.recall(uploads);
+            Ok(index)
         })
     }
 
-    /// Encode without submitting. The uniforms of the draws stay behind in
-    /// `resources` until [`Self::submit_encoded`].
+    /// Encode without submitting. The uniforms of the draws and the bytes of
+    /// uploads stay behind in `resources` until [`Self::submit_encoded`].
     fn encode<'r, 'data>(
         &self,
         resources: &mut Resources,
@@ -1447,7 +1452,10 @@ impl Queue {
             .lock()
             .map_err(|_| Error::InvalidState)?;
         let encoded = programmable::validated(self.context.raw_device(), || {
-            self.encode_commands(resources, commands, marker)
+            let mut staging = core::mem::take(&mut resources.staging);
+            let encoded = self.encode_commands(resources, &mut staging, commands, marker);
+            resources.staging = staging;
+            encoded
         });
         if encoded.is_err() {
             // What was cached may be invalid. Earlier draws of the submission
@@ -1457,6 +1465,7 @@ impl Queue {
                 Ok(())
             });
             resources.draw_bindings = Default::default();
+            resources.clear_pipelines.clear();
         }
         encoded
     }
@@ -1464,6 +1473,7 @@ impl Queue {
     fn encode_commands<'r, 'data>(
         &self,
         resources: &mut Resources,
+        staging: &mut staging::Staging,
         commands: &CommandBuffer<'r, 'data>,
         marker: Option<&raw::Buffer>,
     ) -> Result<raw::CommandBuffer> {
@@ -1488,7 +1498,7 @@ impl Queue {
         resources
             .draw_bindings
             .reserve(self.context.raw_device(), self.context.raw_queue(), draws);
-        let mut staging = staging::Staging::new(commands.commands().iter().map(|command| {
+        staging.expect(commands.commands().iter().map(|command| {
             match command {
                 Command::WriteBuffer { data, .. } => data.len() as u64,
                 Command::WriteTexture { texture, write } => resources
@@ -1572,7 +1582,7 @@ impl Queue {
                     let texture_resource = resources.texture(*texture)?;
                     encode_texture_upload(
                         self.context.raw_device(),
-                        &mut staging,
+                        staging,
                         &mut encoder,
                         &texture_resource,
                         *write,
@@ -1675,7 +1685,6 @@ impl Queue {
         if let Some(marker) = marker {
             encoder.clear_buffer(marker, 0, None);
         }
-        staging.finish();
         Ok(encoder.finish())
     }
 
@@ -1799,6 +1808,7 @@ impl Queue {
             render_pass.begin_pipeline_statistics_query(set, 0);
         }
         let mut state = PassState {
+            applied: Applied::default(),
             pipeline: None,
             pipeline_id: None,
             vertex_buffers: std::array::from_fn(|_| None),
@@ -1823,7 +1833,8 @@ impl Queue {
                     if pipeline.has_depth != state.has_depth_attachment {
                         return Err(Error::InvalidState);
                     }
-                    render_pass.set_pipeline(&pipeline.pipeline);
+                    // The texture can ask for another variant of it, so it is
+                    // set with the draw.
                 }
                 Command::SetProgrammablePipeline(pipeline) => {
                     let pipeline = resources.programmable_pipeline(
@@ -1835,6 +1846,7 @@ impl Queue {
                         return Err(Error::InvalidState);
                     }
                     render_pass.set_pipeline(&pipeline.pipeline);
+                    state.applied.forget_draws();
                     state.programmable = Some(pipeline);
                     state.pipeline = None;
                     state.pipeline_id = None;
@@ -1885,8 +1897,6 @@ impl Queue {
                             return Err(Error::InvalidState);
                         }
                         state.pipeline = Some(pipeline);
-                        let pipeline = state.pipeline.as_ref().ok_or(Error::InvalidState)?;
-                        render_pass.set_pipeline(&pipeline.pipeline);
                     }
                 }
                 Command::SetSampler(sampler) => {
@@ -1896,12 +1906,16 @@ impl Queue {
                 Command::SetUniforms(uniforms) => state.uniforms = Some(*uniforms),
                 Command::SetScissor(scissor) => {
                     let rectangle = scissor.unwrap_or(desc.area());
-                    render_pass.set_scissor_rect(
+                    let [x, y, width, height] = [
                         rectangle.x(),
                         rectangle.y(),
                         rectangle.width(),
                         rectangle.height(),
-                    );
+                    ];
+                    if state.applied.scissor != Some([x, y, width, height]) {
+                        render_pass.set_scissor_rect(x, y, width, height);
+                        state.applied.scissor = Some([x, y, width, height]);
+                    }
                 }
                 Command::SetBlendConstant([r, g, b, a]) => {
                     render_pass.set_blend_constant(raw::Color {
@@ -1933,7 +1947,7 @@ impl Queue {
                     self.encode_draw(
                         &mut render_pass,
                         &mut resources.draw_bindings,
-                        &state,
+                        &mut state,
                         *vertex_count,
                         *first_vertex,
                         0..1,
@@ -1955,7 +1969,7 @@ impl Queue {
                     self.encode_indexed_draw(
                         &mut render_pass,
                         &mut resources.draw_bindings,
-                        &state,
+                        &mut state,
                         *first_index..*first_index + *index_count,
                         *base_vertex,
                         0..1,
@@ -1978,7 +1992,7 @@ impl Queue {
                     self.encode_draw(
                         &mut render_pass,
                         &mut resources.draw_bindings,
-                        &state,
+                        &mut state,
                         *vertex_count,
                         *first_vertex,
                         *first_instance..*first_instance + *instance_count,
@@ -2002,7 +2016,7 @@ impl Queue {
                     self.encode_indexed_draw(
                         &mut render_pass,
                         &mut resources.draw_bindings,
-                        &state,
+                        &mut state,
                         *first_index..*first_index + *index_count,
                         *base_vertex,
                         *first_instance..*first_instance + *instance_count,
@@ -2036,50 +2050,54 @@ impl Queue {
         pipeline: &GpuClearPipeline,
         color: ir::Color,
     ) {
-        let uniform_buffer =
-            self.context
-                .device
-                .raw_device()
-                .create_buffer(&raw::BufferDescriptor {
-                    label: Some("sgfx wgpu partial clear uniforms"),
-                    size: core::mem::size_of::<ClearUniforms>() as u64,
-                    usage: raw::BufferUsages::UNIFORM | raw::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
         let uniforms = ClearUniforms {
             color: color.components(),
         };
-        self.context.device.raw_queue().write_buffer(
-            &uniform_buffer,
-            0,
-            bytemuck::bytes_of(&uniforms),
-        );
-        let bind_group =
-            self.context
-                .device
-                .raw_device()
-                .create_bind_group(&raw::BindGroupDescriptor {
-                    label: Some("sgfx wgpu partial clear bind group"),
-                    layout: &pipeline.bind_group_layout,
-                    entries: &[raw::BindGroupEntry {
-                        binding: 0,
-                        resource: raw::BindingResource::Buffer(raw::BufferBinding {
-                            buffer: &uniform_buffer,
-                            offset: 0,
-                            size: None,
-                        }),
-                    }],
-                });
+        let mut colors = pipeline
+            .colors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = match colors.iter().position(|(known, _)| *known == uniforms) {
+            Some(index) => index,
+            None => {
+                if colors.len() == MAX_CLEAR_COLORS {
+                    colors.remove(0);
+                }
+                let group = self.clear_color(pipeline, uniforms);
+                colors.push((uniforms, group));
+                colors.len() - 1
+            }
+        };
         render_pass.set_pipeline(&pipeline.pipeline);
-        render_pass.set_bind_group(0, &bind_group, &[]);
+        render_pass.set_bind_group(0, &colors[index].1, &[]);
         render_pass.draw(0..3, 0..1);
+    }
+
+    fn clear_color(&self, pipeline: &GpuClearPipeline, uniforms: ClearUniforms) -> raw::BindGroup {
+        let device = self.context.device.raw_device();
+        let buffer = device.create_buffer(&raw::BufferDescriptor {
+            label: Some("sgfx wgpu partial clear uniforms"),
+            size: core::mem::size_of::<ClearUniforms>() as u64,
+            usage: raw::BufferUsages::UNIFORM | raw::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let queue = self.context.device.raw_queue();
+        queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&uniforms));
+        device.create_bind_group(&raw::BindGroupDescriptor {
+            label: Some("sgfx wgpu partial clear bind group"),
+            layout: &pipeline.bind_group_layout,
+            entries: &[raw::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        })
     }
 
     fn encode_draw(
         &self,
         render_pass: &mut raw::RenderPass<'_>,
         bindings: &mut draw_bindings::DrawBindings,
-        state: &PassState,
+        state: &mut PassState,
         vertex_count: u32,
         first_vertex: u32,
         instances: core::ops::Range<u32>,
@@ -2089,13 +2107,7 @@ impl Queue {
             render_pass.draw(first_vertex..first_vertex + vertex_count, instances);
             return Ok(());
         }
-        let pipeline = state.pipeline.as_ref().ok_or(Error::InvalidState)?;
-        let (vertex_buffer, offset) = state.vertex_buffers[0]
-            .as_ref()
-            .ok_or(Error::InvalidState)?;
-        let uniforms = state.uniforms.ok_or(Error::InvalidState)?;
-        self.set_draw_bindings(render_pass, bindings, pipeline, uniforms, state)?;
-        render_pass.set_vertex_buffer(0, vertex_buffer.buffer.slice(*offset..));
+        self.prepare_draw(render_pass, bindings, state)?;
         render_pass.draw(first_vertex..first_vertex + vertex_count, 0..1);
         Ok(())
     }
@@ -2104,7 +2116,7 @@ impl Queue {
         &self,
         render_pass: &mut raw::RenderPass<'_>,
         bindings: &mut draw_bindings::DrawBindings,
-        state: &PassState,
+        state: &mut PassState,
         indices: core::ops::Range<u32>,
         base_vertex: i32,
         instances: core::ops::Range<u32>,
@@ -2123,19 +2135,13 @@ impl Queue {
             render_pass.draw_indexed(indices, base_vertex, instances);
             return Ok(());
         }
-        let pipeline = state.pipeline.as_ref().ok_or(Error::InvalidState)?;
-        let (vertex_buffer, vertex_offset) = state.vertex_buffers[0]
-            .as_ref()
-            .ok_or(Error::InvalidState)?;
-        let (index_buffer, index_offset, index_kind) =
-            state.index_buffer.as_ref().ok_or(Error::InvalidState)?;
-        let uniforms = state.uniforms.ok_or(Error::InvalidState)?;
-        self.set_draw_bindings(render_pass, bindings, pipeline, uniforms, state)?;
-        render_pass.set_vertex_buffer(0, vertex_buffer.buffer.slice(*vertex_offset..));
-        render_pass.set_index_buffer(
-            index_buffer.buffer.slice(*index_offset..),
-            index_format(*index_kind),
-        );
+        self.prepare_draw(render_pass, bindings, state)?;
+        let (buffer, offset, format) = state.index_buffer.as_ref().ok_or(Error::InvalidState)?;
+        let wanted = Some((Arc::as_ptr(buffer), *offset, *format));
+        if state.applied.index_buffer != wanted {
+            render_pass.set_index_buffer(buffer.buffer.slice(*offset..), index_format(*format));
+            state.applied.index_buffer = wanted;
+        }
         render_pass.draw_indexed(indices, base_vertex, 0..1);
         Ok(())
     }
@@ -2165,14 +2171,19 @@ impl Queue {
         Ok(())
     }
 
-    fn set_draw_bindings(
+    /// Set what a draw with a fixed-function pipeline needs and the pass does
+    /// not have yet.
+    fn prepare_draw(
         &self,
         render_pass: &mut raw::RenderPass<'_>,
         bindings: &mut draw_bindings::DrawBindings,
-        pipeline: &GpuPipeline,
-        uniforms: DrawUniforms,
-        state: &PassState,
+        state: &mut PassState,
     ) -> Result<()> {
+        let pipeline = state.pipeline.as_ref().ok_or(Error::InvalidState)?;
+        let (vertex_buffer, offset) = state.vertex_buffers[0]
+            .as_ref()
+            .ok_or(Error::InvalidState)?;
+        let uniforms = state.uniforms.ok_or(Error::InvalidState)?;
         let sampled = if pipeline.requires_texture {
             let texture = state.texture.as_ref().ok_or(Error::InvalidState)?;
             let sampler = state.sampler.as_ref().ok_or(Error::InvalidState)?;
@@ -2185,7 +2196,7 @@ impl Queue {
         } else {
             None
         };
-        let (group, offset) = bindings
+        let bound = bindings
             .bind(
                 self.context.raw_device(),
                 &pipeline.bind_group_layout,
@@ -2193,7 +2204,21 @@ impl Queue {
                 sampled,
             )
             .ok_or(Error::InvalidState)?;
-        render_pass.set_bind_group(0, group, &[offset]);
+        let applied = &mut state.applied;
+        if applied.pipeline != Some(Arc::as_ptr(pipeline)) {
+            render_pass.set_pipeline(&pipeline.pipeline);
+            applied.pipeline = Some(Arc::as_ptr(pipeline));
+        }
+        if applied.bindings != Some(bound) {
+            let (group, offset) = bound;
+            render_pass.set_bind_group(0, bindings.group(group), &[offset]);
+            applied.bindings = Some(bound);
+        }
+        let wanted = Some((Arc::as_ptr(vertex_buffer), *offset));
+        if applied.vertex_buffer != wanted {
+            render_pass.set_vertex_buffer(0, vertex_buffer.buffer.slice(*offset..));
+            applied.vertex_buffer = wanted;
+        }
         Ok(())
     }
 }
@@ -2270,7 +2295,31 @@ impl CommandSubmitter for Executor<'_> {
     }
 }
 
+/// What the pass already has. Most draws differ from the one before in little,
+/// and each setting costs a look at its resources and a command.
+#[derive(Default)]
+struct Applied {
+    /// By address, which stays theirs while the resources hold them.
+    pipeline: Option<*const GpuPipeline>,
+    vertex_buffer: Option<(*const GpuBuffer, u64)>,
+    index_buffer: Option<(*const GpuBuffer, u64, IndexFormat)>,
+    /// The group of [`draw_bindings::DrawBindings`] and the offset into it.
+    bindings: Option<(usize, u32)>,
+    scissor: Option<[u32; 4]>,
+}
+
+impl Applied {
+    /// Programmable draws set anything.
+    fn forget_draws(&mut self) {
+        *self = Self {
+            scissor: self.scissor,
+            ..Self::default()
+        };
+    }
+}
+
 struct PassState {
+    applied: Applied,
     pipeline: Option<Arc<GpuPipeline>>,
     pipeline_id: Option<RenderPipelineId>,
     vertex_buffers: [Option<(Arc<GpuBuffer>, u64)>; ir::MAX_VERTEX_BUFFERS],
@@ -2291,7 +2340,7 @@ struct Uniforms {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct ClearUniforms {
     color: [f32; 4],
 }
@@ -2333,9 +2382,13 @@ struct GpuPipeline {
     sample_mode: Option<TextureSampleMode>,
 }
 
+const MAX_CLEAR_COLORS: usize = 8;
+
 struct GpuClearPipeline {
     pipeline: raw::RenderPipeline,
     bind_group_layout: raw::BindGroupLayout,
+    /// The colors of late. A window is cleared to the same one again and again.
+    colors: std::sync::Mutex<Vec<(ClearUniforms, raw::BindGroup)>>,
 }
 
 /// The bytes of a row of an upload, and those from one staged row to the next.
@@ -2800,6 +2853,7 @@ fn create_clear_pipeline(
     GpuClearPipeline {
         pipeline,
         bind_group_layout,
+        colors: Default::default(),
     }
 }
 

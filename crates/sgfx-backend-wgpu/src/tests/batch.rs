@@ -277,3 +277,86 @@ fn a_failure_in_a_batch_leaves_the_other_command_buffers() {
         assert_eq!(found[draw.pixel as usize], draw.expected());
     }
 }
+
+#[test]
+fn uploads_use_the_same_memory_again() {
+    let _guard = HEADLESS_WGPU_TEST_LOCK.lock().unwrap();
+    let Some(device) = headless_device() else {
+        return;
+    };
+    let context = device.create_context();
+    let table = Rc::new(ResourceTable::new());
+    let texture = |side| {
+        let extent = Extent2D::new(side, side).unwrap();
+        let usage =
+            TextureUsage::RENDER_ATTACHMENT | TextureUsage::PRESENT | TextureUsage::COPY_DST;
+        let desc = TextureDesc::new(TextureFormat::Bgra8Unorm, extent, usage).unwrap();
+        table.define_texture(desc).unwrap().id()
+    };
+    const SIDES: [u32; 3] = [SIDE, 100, 300];
+    let targets = SIDES.map(texture);
+    let images = SIDES.map(|side| {
+        let format = TextureFormat::Bgra8Unorm;
+        Arc::new(context.create_image(side, side, format).unwrap())
+    });
+    let queue = context.create_queue();
+    let mut resources = context.create_resources(Rc::clone(&table));
+    for (target, image) in targets.iter().zip(&images) {
+        resources.map_image(*target, Arc::clone(image)).unwrap();
+    }
+    let upload = |resources: &mut Resources, index: usize, round: u32| {
+        let side = SIDES[index];
+        let bytes = (0..side * side)
+            .flat_map(|pixel| (pixel * 7 + round * 1_000_003).to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut encoder = CommandEncoder::new(table.as_ref());
+        let rect = PixelRect::new(0, 0, side, side).unwrap();
+        encoder
+            .write_texture(
+                table.texture_ref(targets[index]).unwrap(),
+                TextureWrite::new(rect, side * 4, &bytes).unwrap(),
+            )
+            .unwrap();
+        let commands = encoder.finish().unwrap();
+        queue.executor(resources).execute(&commands).unwrap();
+        bytes
+    };
+    let wait = || device.raw_device().poll(raw::Maintain::Wait);
+    let mut memory = Vec::new();
+    for round in 0..12 {
+        // Two uploads before the device is asked whether it has finished, so
+        // that the second one cannot have the memory of the first.
+        for index in [0, 1] {
+            let bytes = upload(&mut resources, index, round);
+            if index == 1 {
+                let found = readback_pixels(&device, &images[index]);
+                assert_eq!(found.concat(), bytes, "round {round}");
+            }
+        }
+        let found = readback_pixels(&device, &images[0]);
+        wait();
+        assert_eq!(u32::from_le_bytes(found[3]), 21 + round * 1_000_003);
+        let idle = resources.staging.idle();
+        if round == 0 {
+            memory = idle;
+            assert!(!memory.is_empty());
+        } else {
+            assert_eq!(idle.len(), memory.len());
+            assert!(idle.iter().all(|buffer| memory.contains(buffer)));
+        }
+    }
+    // What a large upload needed is not kept forever.
+    let bytes = upload(&mut resources, 2, 1);
+    assert_eq!(readback_pixels(&device, &images[2]).concat(), bytes);
+    wait();
+    let largest = |resources: &Resources| {
+        let idle = resources.staging.idle();
+        idle.iter().map(|buffer| buffer.size()).max().unwrap()
+    };
+    assert!(largest(&resources) >= 360_000);
+    for round in 0..10 {
+        upload(&mut resources, 0, round);
+        wait();
+    }
+    assert!(largest(&resources) < 360_000);
+}
