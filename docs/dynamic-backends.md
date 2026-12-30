@@ -15,8 +15,8 @@ Use the generic loader for a standard-Rust client:
 sgfx = { git = "https://github.com/petitstrawberry/sgfx", default-features = false, features = ["std", "backend-dynamic"] }
 ```
 
-Default features enable `backend-dynamic`. Legacy native64 processes use
-`legacy-scarlet-std`; AArch64 Linux-ABI clients use `scarlet-native-api`.
+Default features enable `backend-dynamic`. AArch64 Linux-ABI clients use
+`scarlet-native-api`.
 The facade has no static Adreno or VirGL dependency, including optional
 references. The former `backend-scarlet-adreno` and `backend-scarlet-virgl`
 features have been removed; applications use `backend-dynamic` instead.
@@ -267,8 +267,8 @@ artifact hashes match the supplied staging tree.
 The smoke fixture runs dynamic scenes in one guest and
 checks triangle pixels, a 4 MiB upload, synchronous/asynchronous execution,
 completion and object lifetimes, low-level queues, shared images, readback and
-buffer retirement. When staged, the standard probe and legacy fixture also
-verify dynamic loading and rejection of a missing driver. The fixture records
+buffer retirement. When staged, the standard probe also verifies dynamic loading
+and rejection of a missing driver. The fixture records
 dynamic execution timings in `result.json`; it no longer builds a static
 comparison binary. Guest correctness `PASS` is distinct from a performance
 guarantee: retain `result.json`/`serial.log` and account for host/QEMU scheduling

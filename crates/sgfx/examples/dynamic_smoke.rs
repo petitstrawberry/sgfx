@@ -1587,18 +1587,14 @@ fn main() {
                 || arg == "--import-refresh-only"
                 || arg == "--program-churn-only"
         }) {
-            for program in ["/bin/sgfx-probe", "/bin/sgfx-legacy-smoke"] {
-                if std::path::Path::new(program).is_file() {
-                    assert!(
-                        std::process::Command::new(program)
-                            .status()
-                            .unwrap()
-                            .success(),
-                        "{program} failed"
-                    );
-                }
-            }
             if std::path::Path::new("/bin/sgfx-probe").is_file() {
+                assert!(
+                    std::process::Command::new("/bin/sgfx-probe")
+                        .status()
+                        .unwrap()
+                        .success(),
+                    "/bin/sgfx-probe failed"
+                );
                 assert!(
                     !std::process::Command::new("/bin/sgfx-probe")
                         .env("SGFX_DRIVER_PATH", "/tmp/sgfx-driver-does-not-exist")

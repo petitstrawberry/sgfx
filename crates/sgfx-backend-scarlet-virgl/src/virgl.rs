@@ -13,15 +13,8 @@ use gpu_raw::{
     GpuContext as RawContext, GpuDialect as RawDialect, GpuImage as RawImage, GpuImageBgraRect,
     GpuQueryInfo, GpuQueue as RawQueue,
 };
-#[cfg(feature = "std")]
 use scarlet_os::handle::{Handle, HandleError, HandleResult};
-#[cfg(feature = "std")]
 use scarlet_os::ipc::SharedMemory;
-#[cfg(not(feature = "std"))]
-use std::{
-    handle::{Handle, HandleError, HandleResult},
-    ipc::SharedMemory,
-};
 
 use crate::completion::SubmitMode;
 use crate::dispatch::NativeScheduler;
@@ -368,7 +361,7 @@ pub(crate) struct Device {
     pub(crate) raw: RawGpu,
     dialect: RawDialect,
     capabilities: Capabilities,
-    #[cfg(all(feature = "std", feature = "programmable"))]
+    #[cfg(feature = "programmable")]
     pub(crate) compute_supported: Cell<Option<bool>>,
 }
 
@@ -412,7 +405,7 @@ impl Device {
             raw,
             dialect,
             capabilities,
-            #[cfg(all(feature = "std", feature = "programmable"))]
+            #[cfg(feature = "programmable")]
             compute_supported: Cell::new(None),
         })
     }
@@ -434,7 +427,6 @@ impl Device {
             cleanup_failed: Rc::new(Cell::new(false)),
             next_object_handle: Cell::new(FIRST_DYNAMIC_OBJECT_HANDLE),
             scheduler: Rc::new(RefCell::new(None)),
-            #[cfg(feature = "std")]
             queries: Default::default(),
         })
     }
@@ -446,12 +438,10 @@ pub(crate) struct Context {
     cleanup_failed: Rc<Cell<bool>>,
     next_object_handle: Cell<u32>,
     pub(crate) scheduler: SharedScheduler,
-    #[cfg(feature = "std")]
     pub(crate) queries: crate::queries::Scopes,
 }
 
 impl Context {
-    #[cfg(feature = "std")]
     pub(crate) fn timestamp_ns(&self) -> HandleResult<u64> {
         use scarlet_os::handle::capability::memory_mapping::{MemoryMappingOps, flags, prot};
         wait_scheduled(&self.scheduler)?;
@@ -679,11 +669,9 @@ impl Context {
     ) -> HandleResult<(Texture, u32, u32)> {
         let transferred_handle = handle.as_raw();
         let raw = RawImage::from_handle(handle).inspect_err(|error| {
-            #[cfg(feature = "std")]
             std::eprintln!("[SGFX import] stage=adopt_image context={} transferred_handle={transferred_handle} error={error:?}", self.handle_id());
         })?;
         let info = raw.query().inspect_err(|error| {
-            #[cfg(feature = "std")]
             std::eprintln!("[SGFX import] stage=query_image context={} transferred_handle={transferred_handle} error={error:?}", self.handle_id());
         })?;
         if info.format != gpu_raw::GPU_IMAGE_FORMAT_BGRA8_UNORM
@@ -691,7 +679,6 @@ impl Context {
             || info.width == 0
             || info.height == 0
         {
-            #[cfg(feature = "std")]
             std::eprintln!(
                 "[SGFX import] stage=validate_image context={} transferred_handle={transferred_handle} info={info:?}",
                 self.handle_id()
@@ -699,7 +686,6 @@ impl Context {
             return Err(HandleError::InvalidParameter);
         }
         let resource_id = resource_id_from_token(self.raw.attach_image(&raw).inspect_err(|error| {
-            #[cfg(feature = "std")]
             std::eprintln!("[SGFX import] stage=attach_image context={} transferred_handle={transferred_handle} info={info:?} error={error:?}", self.handle_id());
         })?)?;
         let texture = Texture {
@@ -787,13 +773,11 @@ impl Context {
             spec.array_layers,
             spec.cube,
         ).inspect_err(|_error| {
-            #[cfg(feature = "std")]
             if std::env::var_os("SGFX_VULKAN_TRACE").is_some() {
                 std::eprintln!("[SGFX native] image allocation failed: slot={} extent={}x{} layers={} mips={} format={format} error={_error:?}", spec.slot, spec.width, spec.height, spec.array_layers, spec.mip_levels);
             }
         })?;
         let resource_id = resource_id_from_token(self.raw.attach_image(&raw).inspect_err(|_error| {
-            #[cfg(feature = "std")]
             if std::env::var_os("SGFX_VULKAN_TRACE").is_some() {
                 std::eprintln!("[SGFX native] image attachment failed: slot={} extent={}x{} error={_error:?}", spec.slot, spec.width, spec.height);
             }
@@ -2052,7 +2036,6 @@ impl Queue {
             || info.max_pending_submissions == 0
             || info.max_opaque_command_size < self.raw.max_opaque_command_size()
         {
-            #[cfg(feature = "std")]
             std::eprintln!(
                 "[SGFX native] async capability mismatch: info={info:?} required_size={}",
                 self.raw.max_opaque_command_size()
@@ -3321,7 +3304,6 @@ impl Drop for Queue {
         })();
         if let Err(error) = result {
             self.cleanup_failed.set(true);
-            #[cfg(feature = "std")]
             std::eprintln!("[SGFX teardown] stage=queue error={error:?}");
         }
     }

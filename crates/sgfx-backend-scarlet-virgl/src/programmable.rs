@@ -149,7 +149,7 @@ impl IrResources {
         &self,
         id: ir::ComputePipelineId,
     ) -> Result<(), IrSubmitError> {
-        #[cfg(all(feature = "std", feature = "programmable"))]
+        #[cfg(feature = "programmable")]
         {
             super::compute::compile_pipeline(self, id)?;
             let driver::Context::Virgl(context) = &self.context;
@@ -353,16 +353,13 @@ fn compile_pipeline(
             .iter()
             .any(|location| !vertex.output_locations.contains(location))
     {
-        #[cfg(feature = "std")]
-        {
-            std::eprintln!(
-                "[SGFX VirGL] missing pipeline interface: attributes={:?} VS inputs={:?} VS outputs={:?} FS inputs={:?}",
-                attributes().collect::<Vec<_>>(),
-                vertex.inputs,
-                vertex.outputs,
-                fragment.inputs
-            );
-        }
+        std::eprintln!(
+            "[SGFX VirGL] missing pipeline interface: attributes={:?} VS inputs={:?} VS outputs={:?} FS inputs={:?}",
+            attributes().collect::<Vec<_>>(),
+            vertex.inputs,
+            vertex.outputs,
+            fragment.inputs
+        );
         return Err(ir::Error::InvalidDescriptor.into());
     }
     for input in &vertex.inputs {
@@ -398,12 +395,9 @@ fn compile_pipeline(
         // Vulkan requires. A vec2 buffer may therefore feed a vec4 input; excess
         // components are likewise ignored. Scalar interpretation must match.
         if scalar != input.scalar {
-            #[cfg(feature = "std")]
-            {
-                std::eprintln!(
-                    "[SGFX VirGL] vertex attribute mismatch: shader={input:?} attribute={attribute:?}"
-                );
-            }
+            std::eprintln!(
+                "[SGFX VirGL] vertex attribute mismatch: shader={input:?} attribute={attribute:?}"
+            );
             return Err(ir::Error::InvalidDescriptor.into());
         }
     }
@@ -420,12 +414,9 @@ fn compile_pipeline(
             || input.scalar != output.scalar
             || !(vertex_spirv && fragment_spirv) && input.interpolation != output.interpolation
         {
-            #[cfg(feature = "std")]
-            {
-                std::eprintln!(
-                    "[SGFX VirGL] stage interface mismatch: vertex={output:?} fragment={input:?}"
-                );
-            }
+            std::eprintln!(
+                "[SGFX VirGL] stage interface mismatch: vertex={output:?} fragment={input:?}"
+            );
             return Err(ir::Error::InvalidDescriptor.into());
         }
     }
@@ -434,7 +425,6 @@ fn compile_pipeline(
         .iter()
         .any(|shader| shader.tgsi.len() > 256 * 1024)
     {
-        #[cfg(feature = "std")]
         std::eprintln!(
             "[SGFX VirGL] shader exceeds source limit: vertex={} fragment={} limit={}",
             vertex.tgsi.len(),
@@ -585,7 +575,6 @@ fn compile_pipeline(
         Ok::<_, IrSubmitError>(())
     })();
     if let Err(cause) = binding_validation {
-        #[cfg(feature = "std")]
         std::eprintln!(
             "[SGFX VirGL] binding layout mismatch: layout={:?} VS uniforms={:?} push={:?} textures={:?} FS uniforms={:?} push={:?} textures={:?}",
             pipeline.layout(),
@@ -918,14 +907,12 @@ pub(super) fn decode_draw(
         core::iter::once(pass.attachment).chain(pass.additional_attachments.iter().copied());
     for target in pipeline.color_targets() {
         let Some(attachment) = attached.next() else {
-            #[cfg(feature = "std")]
             std::eprintln!(
                 "[SGFX VirGL] draw descriptor: missing color attachment target={target:?}"
             );
             return Err(ir::Error::InvalidDescriptor.into());
         };
         if resources.resources.texture(attachment)?.format() != target.format() {
-            #[cfg(feature = "std")]
             std::eprintln!(
                 "[SGFX VirGL] draw descriptor: color format mismatch attachment={:?} target={target:?}",
                 resources.resources.texture(attachment)?
@@ -936,7 +923,6 @@ pub(super) fn decode_draw(
     if attached.next().is_some()
         || pipeline.depth_state().is_some() && pass.depth_attachment.is_none()
     {
-        #[cfg(feature = "std")]
         std::eprintln!(
             "[SGFX VirGL] draw descriptor: attachment count/depth mismatch colors={:?} depth={:?} pass_depth={:?} additional={}",
             pipeline.color_targets().collect::<Vec<_>>(),
@@ -1012,7 +998,6 @@ pub(super) fn decode_draw(
                     || !size.is_multiple_of(4)
                     || offset.checked_add(size).is_none_or(|end| end > desc.size())
                 {
-                    #[cfg(feature = "std")]
                     std::eprintln!(
                         "[SGFX VirGL] draw descriptor: storage binding stage={:?} group={} binding={} offset={offset} size={size} descriptor={desc:?} view_limit={}",
                         shader.stage,
@@ -1220,7 +1205,6 @@ pub(super) fn decode_draw(
                     .ok_or(ir::Error::Overflow)?;
                 let bytes = pending.range(resources, buffer, start..end)?;
                 let words = uniform_words(binding, bytes.as_ref(), 0, size).inspect_err(|_error| {
-                    #[cfg(feature = "std")]
                     if std::env::var_os("SGFX_VULKAN_TRACE").is_some() {
                         eprintln!(
                             "[SGFX VirGL] uniform snapshot failed: {_error:?} stage={:?} group={} binding={} declared_bytes={} required_bytes={} bound_bytes={size} offset={offset} available={}",
@@ -1295,7 +1279,6 @@ pub(super) fn decode_draw(
             attribute_end,
         )?;
         if end > length as u64 {
-            #[cfg(feature = "std")]
             if std::env::var_os("SGFX_VULKAN_TRACE").is_some() {
                 eprintln!(
                     "[SGFX VirGL] vertex shadow out of bounds: slot={slot} offset={offset} maximum_vertex={maximum_vertex} first_instance={first_instance} instance_count={instance_count} stride={} attribute_end={attribute_end} end={end} available={}",

@@ -145,6 +145,3 @@ cargo check --locked -p sgfx --target riscv64gc-unknown-scarlet
 cargo check --locked -p sgfx --target aarch64-unknown-scarlet
 cargo check --locked -p sgfx --target x86_64-unknown-scarlet
 ```
-
-The `legacy-scarlet-std` feature is retained only for the older no_std
-userspace target and is not the normal Scarlet configuration.
